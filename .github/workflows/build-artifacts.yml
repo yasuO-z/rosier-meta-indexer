@@ -29,10 +29,6 @@ on:
         description: Version tag the archive names carry (v0.1.0).
         required: true
         type: string
-    secrets:
-      APK_SIGNING_KEY:
-        description: RSA private key the Alpine packages are signed with (packaging/linux/rosier-apk.rsa.pub is its public half). Without it they are built unsigned.
-        required: false
 
 permissions:
   contents: read
@@ -87,7 +83,7 @@ jobs:
         run: packaging/third-party-licenses.sh
 
       - name: Strip
-        run: strip target/release/rosier
+        run: strip target/release/rosier-meta-indexer
 
       # A glibc binary runs only where the C library is at least as new as the
       # newest GLIBC_x.y symbol it links.
@@ -96,7 +92,7 @@ jobs:
           MAX_GLIBC: "2.35"
         run: |
           set -o pipefail
-          need="$(objdump -T target/release/rosier | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+          need="$(objdump -T target/release/rosier-meta-indexer | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
           test -n "${need}"
           highest="$(printf '%s\n%s\n' "${need}" "${MAX_GLIBC}" | sort -V | tail -n 1)"
           if [ "${highest}" != "${MAX_GLIBC}" ]; then
@@ -108,9 +104,9 @@ jobs:
       # libmpv must stay a run-time dlopen and libjpeg-turbo static.
       - name: Check the linked libraries
         run: |
-          readelf -d target/release/rosier | grep NEEDED
-          if readelf -d target/release/rosier | grep -E 'NEEDED.*(turbojpeg|mpv)'; then
-            echo "::error::rosier links libturbojpeg or libmpv dynamically"
+          readelf -d target/release/rosier-meta-indexer | grep NEEDED
+          if readelf -d target/release/rosier-meta-indexer | grep -E 'NEEDED.*(turbojpeg|mpv)'; then
+            echo "::error::rosier-meta-indexer links libturbojpeg or libmpv dynamically"
             exit 1
           fi
 
@@ -151,11 +147,11 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          dpkg-deb --info "dist/rosier-${TAG}-${TARGET}.deb"
-          dpkg-deb --contents "dist/rosier-${TAG}-${TARGET}.deb" | grep -q ' ./usr/bin/rosier$'
+          dpkg-deb --info "dist/rosier-meta-indexer-${TAG}-${TARGET}.deb"
+          dpkg-deb --contents "dist/rosier-meta-indexer-${TAG}-${TARGET}.deb" | grep -q ' ./usr/bin/rosier-meta-indexer$'
           # The AppImage starts and carries libmpv.
-          APPIMAGE_EXTRACT_AND_RUN=1 "dist/rosier-${TAG}-${TARGET}.AppImage" --version
-          (cd "${RUNNER_TEMP}" && "${GITHUB_WORKSPACE}/dist/rosier-${TAG}-${TARGET}.AppImage" --appimage-extract > /dev/null)
+          APPIMAGE_EXTRACT_AND_RUN=1 "dist/rosier-meta-indexer-${TAG}-${TARGET}.AppImage" --version
+          (cd "${RUNNER_TEMP}" && "${GITHUB_WORKSPACE}/dist/rosier-meta-indexer-${TAG}-${TARGET}.AppImage" --appimage-extract > /dev/null)
           ls "${RUNNER_TEMP}"/squashfs-root/usr/lib/libmpv.so.*
 
       - name: Upload
@@ -197,20 +193,7 @@ jobs:
           # pulling it from Docker Hub once failed on both arches with
           # "authentication required - incorrect username or password".
           IMAGE: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
         run: |
-          # The signing key goes to a file only the container reads, outside the
-          # workspace that is uploaded.
-          keydir="${RUNNER_TEMP}/apk-key"
-          mkdir -p "${keydir}"
-          if [ -n "${APK_SIGNING_KEY}" ]; then
-            printf '%s\n' "${APK_SIGNING_KEY}" > "${keydir}/rosier-apk.rsa"
-            chmod 600 "${keydir}/rosier-apk.rsa"
-            sign=/key/rosier-apk.rsa
-          else
-            echo "::warning::APK_SIGNING_KEY is not set: the Alpine packages are not signed"
-            sign=
-          fi
           # A registry turns some pulls away ("toomanyrequests", "Data limit
           # exceeded"). Both have the same image, and the digest says so.
           for wait in 20 60 120 0; do
@@ -219,7 +202,7 @@ jobs:
             done
             sleep "${wait}"
           done
-          docker run --rm -e TAG -e ARCH -e "APK_SIGNING_KEY_FILE=${sign}" -v "${keydir}:/key:ro" \
+          docker run --rm -e TAG -e ARCH \
             -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
             -v "${PWD}:/src" -w /src "${from}/${IMAGE}" sh -euc '
             apk add -q rustup build-base cmake nasm pkgconf perl binutils git \
@@ -232,16 +215,10 @@ jobs:
             RUSTFLAGS="-C target-feature=-crt-static" TURBOJPEG_SOURCE=vendor TURBOJPEG_STATIC=1 \
               cargo build --release --locked --features vendored-turbojpeg
             packaging/third-party-licenses.sh
-            strip target/release/rosier
+            strip target/release/rosier-meta-indexer
             packaging/linux/apk.sh "${TAG}" "${ARCH}"
-            # Signed: installs with only our public key trusted, as users do.
-            if [ -n "${APK_SIGNING_KEY_FILE}" ]; then
-              cp packaging/linux/rosier-apk.rsa.pub /etc/apk/keys/
-              apk add -q "dist/rosier-${TAG}-${ARCH}-alpine-linux-musl.apk"
-            else
-              apk add -q --allow-untrusted "dist/rosier-${TAG}-${ARCH}-alpine-linux-musl.apk"
-            fi
-            rosier --version
+            apk add -q --allow-untrusted "dist/rosier-meta-indexer-${TAG}-${ARCH}-alpine-linux-musl.apk"
+            rosier-meta-indexer --version
             chown -R "$(stat -c %u:%g /src)" dist target
           '
 
@@ -253,9 +230,55 @@ jobs:
           if-no-files-found: error
 
   windows:
-    uses: ./.github/workflows/windows-packages.yml
-    with:
-      tag: ${{ inputs.tag }}
+    name: windows (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            mpv: x86_64
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            mpv: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the build
+        uses: ./.github/actions/setup-build
+
+      - name: Build
+        run: cargo build --release --locked --features vendored-turbojpeg
+
+      - name: Write the third-party licenses
+        run: packaging/third-party-licenses.sh
+
+      - name: Download libmpv-2.dll
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPV_ARCH: ${{ matrix.mpv }}
+        run: packaging/windows/fetch-libmpv.sh libmpv
+
+      - name: Check that libmpv-2.dll loads
+        run: python -c "import ctypes, sys; v = ctypes.CDLL(sys.argv[1]).mpv_client_api_version(); print('mpv client API', v >> 16, v & 0xffff)" "$(cygpath -w "$PWD/libmpv/libmpv-2.dll")"
+
+      - name: Pack release ZIP
+        run: packaging/windows/package.sh "${TAG}" "${{ matrix.target }}" libmpv
+
+      - name: Upload release ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
 
   macos:
     name: macos (${{ matrix.target }})
@@ -293,17 +316,17 @@ jobs:
           HOMEBREW_CURL_RETRIES: "6"
         run: brew install mpv
 
-      - name: Bundle Rosier.app with libmpv
+      - name: Bundle Rosier Meta Indexer.app with libmpv
         run: packaging/macos/bundle.sh --no-build --mpv
 
       # The executable may link only what macOS ships, the bundled libmpv must
       # load from Frameworks/, and the signature must hold.
       - name: Check the bundle
         run: |
-          app=target/release/Rosier.app
-          otool -L "${app}/Contents/MacOS/rosier"
-          if otool -L "${app}/Contents/MacOS/rosier" | sed 1d | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)'; then
-            echo "::error::rosier links a library outside macOS"
+          app="target/release/Rosier Meta Indexer.app"
+          otool -L "${app}/Contents/MacOS/rosier-meta-indexer"
+          if otool -L "${app}/Contents/MacOS/rosier-meta-indexer" | sed 1d | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)'; then
+            echo "::error::rosier-meta-indexer links a library outside macOS"
             exit 1
           fi
           codesign --verify --deep --strict --verbose=2 "${app}"
@@ -314,18 +337,18 @@ jobs:
       - name: Pack
         run: |
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent target/release/Rosier.app "dist/rosier-${TAG}-${{ matrix.target }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "target/release/Rosier Meta Indexer.app" "dist/rosier-meta-indexer-${TAG}-${{ matrix.target }}.zip"
 
-      # The same app in a disk image: open it and drag Rosier to Applications.
+      # The same app in a disk image: open it and drag Rosier Meta Indexer to Applications.
       - name: Build the disk image
         run: |
           stage="${RUNNER_TEMP}/dmg"
           mkdir -p "${stage}"
-          ditto target/release/Rosier.app "${stage}/Rosier.app"
+          ditto "target/release/Rosier Meta Indexer.app" "${stage}/Rosier Meta Indexer.app"
           ln -s /Applications "${stage}/Applications"
-          hdiutil create -volname Rosier -srcfolder "${stage}" -fs HFS+ -format UDZO -ov \
-            "dist/rosier-${TAG}-${{ matrix.target }}.dmg"
-          hdiutil verify "dist/rosier-${TAG}-${{ matrix.target }}.dmg"
+          hdiutil create -volname "Rosier Meta Indexer" -srcfolder "${stage}" -fs HFS+ -format UDZO -ov \
+            "dist/rosier-meta-indexer-${TAG}-${{ matrix.target }}.dmg"
+          hdiutil verify "dist/rosier-meta-indexer-${TAG}-${{ matrix.target }}.dmg"
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

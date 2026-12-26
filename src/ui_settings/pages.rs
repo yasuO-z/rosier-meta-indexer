@@ -415,8 +415,26 @@ impl Rosier {
 
     pub(super) fn search_page(&self, cx: &mut Context<Self>) -> Div {
         let prompts = self.switch("settings-prompts", self.settings.search_prompts, cx, Self::toggle_search_prompts);
-        let name = t("settings.search-prompts");
-        div().child(group(vec![drawn_row("settings-row-prompts", Icon::PromptSearch, name, prompts)]))
+        let store_wf = self.switch("settings-store-workflow", self.settings.store_workflow, cx, |this, _| {
+            this.settings.store_workflow ^= true;
+        });
+        let ffprobe = self.switch("settings-ffprobe-fallback", self.settings.ffprobe_fallback, cx, |this, _| {
+            this.settings.ffprobe_fallback ^= true;
+        });
+        let rebuild_ctrl = match self.rebuilding_meta {
+            Some((done, total)) => {
+                div().text_xs().text_color(theme::text_dim()).child(format!("{done} / {total}")).into_any_element()
+            }
+            None => small_button("settings-rebuild-meta-btn", t("settings.rebuild-meta-btn"))
+                .on_click(cx.listener(|this, _, _, cx| this.rebuild_all_metadata(cx)))
+                .into_any_element(),
+        };
+        div().child(group(vec![
+            drawn_row("settings-row-prompts", Icon::PromptSearch, t("settings.search-prompts"), prompts),
+            row("settings-row-store-workflow", t("settings.store-workflow"), None, store_wf),
+            row("settings-row-ffprobe-fallback", t("settings.ffprobe-fallback"), None, ffprobe),
+            row("settings-row-rebuild-meta", t("settings.rebuild-meta"), None, rebuild_ctrl),
+        ]))
     }
 
     /// How much the thumbnails are blurred, from the lightest on the left.
@@ -434,7 +452,7 @@ impl Rosier {
             this.hover_tile(None, (0, 0), cx);
         });
         // Beside its switch, so that the rows below stay where they are.
-        let level = self.settings.blur_thumbs.then(|| self.blur_slider(cx));
+        let level = (self.settings.blur_thumbs || self.settings.blur_nsfw).then(|| self.blur_slider(cx));
         let sample = self.settings_window.as_ref().and_then(|w| w.blurred.as_ref()).map(|(_, p)| {
             let picture = img(p.clone()).size_full().object_fit(gpui::ObjectFit::Cover);
             div()
@@ -447,11 +465,69 @@ impl Rosier {
         });
         let blur = div().flex().flex_none().flex_row().items_center().gap(px(14.0));
         let blur = blur.children(sample).children(level).child(switch);
+        let blur_nsfw = self.switch("settings-blur-nsfw", self.settings.blur_nsfw, cx, Self::toggle_blur_nsfw);
+        let hide_nsfw = self.switch("settings-hide-nsfw", self.settings.hide_nsfw, cx, Self::toggle_hide_nsfw);
+        let auto_nsfw = self.switch("settings-auto-nsfw", self.settings.auto_tag_nsfw, cx, |this, _| {
+            this.settings.auto_tag_nsfw ^= true;
+        });
+        let tags_input =
+            self.settings_window.as_ref().map(|w| div().flex_1().min_w(px(160.0)).child(w.nsfw_tags.clone()));
+        let reeval_ctrl = match self.reevaluating_nsfw {
+            Some((done, total)) => {
+                div().text_xs().text_color(theme::text_dim()).child(format!("{done} / {total}")).into_any_element()
+            }
+            None => small_button("settings-reeval-nsfw-btn", t("settings.reeval-nsfw-btn"))
+                .on_click(cx.listener(|this, _, _, cx| this.reevaluate_nsfw(cx)))
+                .into_any_element(),
+        };
+        let tags_ctrl = div()
+            .flex()
+            .flex_1()
+            .min_w(px(220.0))
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .children(tags_input)
+            .child(reeval_ctrl);
+        let civitai_sync = self.switch("settings-civitai-sync", self.settings.civitai_sync, cx, |this, _| {
+            this.settings.civitai_sync ^= true;
+        });
+        let mut civitai_rows = vec![row(
+            "settings-row-civitai-sync",
+            t("settings.civitai-sync"),
+            Some(t("settings.civitai-sync-about").into()),
+            civitai_sync,
+        )];
+        if self.settings.civitai_sync
+            && let Some(key_input) =
+                self.settings_window.as_ref().map(|w| div().w(px(240.0)).child(w.civitai_key.clone()))
+        {
+            civitai_rows.push(row(
+                "settings-row-civitai-key",
+                t("settings.civitai-key"),
+                Some(t("settings.civitai-key-about").into()),
+                key_input,
+            ));
+        }
         let about = tf("settings.private-about", &[("ctrl", shortcut_key())]);
         div()
             .child(self.lock_settings(cx))
             .child(heading(t("lock.thumbs")))
             .child(group(vec![row("settings-row-blur", t("lock.blur"), Some(t("lock.blur-about").into()), blur)]))
+            .child(heading(t("settings.nsfw")))
+            .child(group(vec![
+                row("settings-row-blur-nsfw", t("settings.blur-nsfw"), None, blur_nsfw),
+                row("settings-row-hide-nsfw", t("settings.hide-nsfw"), None, hide_nsfw),
+                row(
+                    "settings-row-auto-nsfw",
+                    t("settings.auto-nsfw"),
+                    Some(t("settings.auto-nsfw-about").into()),
+                    auto_nsfw,
+                ),
+                row("settings-row-nsfw-tags", t("settings.nsfw-tags"), None, tags_ctrl),
+            ]))
+            .child(heading(t("settings.civitai")))
+            .child(group(civitai_rows))
             .child(heading(t("lock.history")))
             .child(group(vec![row("settings-row-private", t("status.private"), Some(about.into()), private)]))
     }

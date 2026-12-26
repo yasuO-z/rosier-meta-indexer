@@ -188,7 +188,7 @@ impl Rosier {
 
     /// The RAW files of the JPEG at `i` while they are one tile. What is marked
     /// is the photo, so it goes to all of them.
-    fn raws_with(&self, i: usize) -> Vec<usize> {
+    pub(super) fn raws_with(&self, i: usize) -> Vec<usize> {
         if self.settings.raw_with_jpeg { self.lib.raws_beside(i) } else { Vec::new() }
     }
 
@@ -226,21 +226,56 @@ impl Rosier {
     pub(super) fn start_marks(db_path: PathBuf, cx: &mut Context<Self>) -> async_channel::Sender<Mark> {
         let (tx, rx) = async_channel::unbounded::<Mark>();
         let (err_tx, err_rx) = async_channel::unbounded::<String>();
+        let (tag_id_tx, tag_id_rx) = async_channel::unbounded::<(i64, i64)>();
+        let (query_id_tx, query_id_rx) = async_channel::unbounded::<(i64, i64)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         cx.background_executor()
             .spawn(async move {
                 let _done = done_tx;
                 let mut conn: Option<rusqlite::Connection> = None;
+                let mut tag_remap: HashMap<i64, i64> = HashMap::new();
+                let mut query_remap: HashMap<i64, i64> = HashMap::new();
                 while let Ok(mark) = rx.recv().await {
                     let saved = (|| -> anyhow::Result<()> {
                         if conn.is_none() {
                             conn = Some(db::open(&db_path)?);
                         }
                         let c = conn.as_ref().expect("opened above");
+                        let resolve = |tid: i64| tag_remap.get(&tid).copied().unwrap_or(tid);
+                        let resolve_q = |qid: i64| query_remap.get(&qid).copied().unwrap_or(qid);
                         match mark {
                             Mark::Rating(id, stars) => db::set_rating(c, id, stars),
                             Mark::Favorite(id, on) => db::set_favorite(c, id, on),
                             Mark::Hidden(id, on) => db::set_hidden_item(c, id, on),
+                            Mark::Nsfw(id, state) => db::set_nsfw(c, id, state),
+                            Mark::AutoNsfw(id, on) => db::set_auto_nsfw(c, id, on).map(|_| ()),
+                            Mark::TagCreate { temp_id, name, items } => {
+                                let tag = db::ensure_tag(c, &name)?;
+                                tag_remap.insert(temp_id, tag.id);
+                                for item_id in items {
+                                    if crate::library::kept(item_id) {
+                                        db::add_item_tag(c, item_id, tag.id)?;
+                                    }
+                                }
+                                let _ = tag_id_tx.try_send((temp_id, tag.id));
+                                Ok(())
+                            }
+                            Mark::TagRename(tid, name) => db::rename_tag(c, resolve(tid), &name),
+                            Mark::TagDelete(tid) => db::delete_tag(c, resolve(tid)),
+                            Mark::TagAdd(item_id, tid) => db::add_item_tag(c, item_id, resolve(tid)),
+                            Mark::TagRemove(item_id, tid) => db::remove_item_tag(c, item_id, resolve(tid)),
+                            Mark::SavedQueryUpsert { temp_id, name, query_json, created, modified } => {
+                                let stored = db::upsert_saved_query(c, &name, &query_json, created, modified)?;
+                                if let Some(tid) = temp_id {
+                                    query_remap.insert(tid, stored.id);
+                                    let _ = query_id_tx.try_send((tid, stored.id));
+                                }
+                                Ok(())
+                            }
+                            Mark::SavedQueryRename(qid, name, modified) => {
+                                db::rename_saved_query(c, resolve_q(qid), &name, modified)
+                            }
+                            Mark::SavedQueryDelete(qid) => db::delete_saved_query(c, resolve_q(qid)),
                             Mark::Watch(id, w) => db::set_position(c, id, &w),
                             Mark::Heat(id, bins) => db::set_heat(c, id, &bins),
                             Mark::Loop(id, ab) => db::set_loop(c, id, ab),
@@ -271,6 +306,22 @@ impl Rosier {
             while let Ok(error) = err_rx.recv().await {
                 let note = i18n::tf("status.save_error", &[("error", error)]);
                 if this.update(cx, |this, cx| this.save_failed(note, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while let Ok((temp_id, real_id)) = tag_id_rx.recv().await {
+                if this.update(cx, |this, cx| this.remap_tag_id(temp_id, real_id, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while let Ok((temp_id, real_id)) = query_id_rx.recv().await {
+                if this.update(cx, |this, cx| this.remap_saved_query_id(temp_id, real_id, cx)).is_err() {
                     break;
                 }
             }
@@ -336,9 +387,18 @@ impl Rosier {
             Mark::Rating(id, _)
             | Mark::Favorite(id, _)
             | Mark::Hidden(id, _)
+            | Mark::Nsfw(id, _)
+            | Mark::AutoNsfw(id, _)
             | Mark::Watch(id, _)
             | Mark::Heat(id, _)
             | Mark::Loop(id, _) => crate::library::kept(*id),
+            Mark::TagAdd(id, _) | Mark::TagRemove(id, _) => crate::library::kept(*id) && !self.private,
+            Mark::TagCreate { .. }
+            | Mark::TagRename(..)
+            | Mark::TagDelete(..)
+            | Mark::SavedQueryUpsert { .. }
+            | Mark::SavedQueryRename(..)
+            | Mark::SavedQueryDelete(..) => !self.private,
             Mark::Turn(p, _) | Mark::Bookmarks(p, _) | Mark::Shift(p, _) | Mark::Layout(p, _) | Mark::Recent(p, _) => {
                 held(p)
             }
@@ -502,5 +562,92 @@ impl Rosier {
             self.scope = Scope::All;
         }
         self.change_db(move |conn| db::set_excluded(conn, &path, hidden), |_, ()| (), cx);
+    }
+
+    /// Invalidates cached thumbnails, ambient backdrop, and active tile play
+    /// for entries whose NSFW state changed.
+    pub(crate) fn invalidate_nsfw_tiles(&mut self, tiles: &[usize], cx: &mut Context<Self>) {
+        if tiles.is_empty() {
+            return;
+        }
+        let mut gone = self.thumbs.invalidate(tiles);
+        gone.extend(self.strip_thumbs.invalidate(tiles));
+        drop_images(gone, cx);
+        if let Some(sel) = self.selected
+            && tiles.contains(&sel)
+        {
+            self.ambient_for = None;
+            if self.settings.blur_nsfw && self.lib.is_nsfw(sel) {
+                self.ambient_missing = false;
+                crate::render_images::clear_image(self.ambient.take(), cx);
+            }
+        }
+        if self.tile_play.as_ref().is_some_and(|p| tiles.contains(&p.entry))
+            || self.moving_tiles.plays.iter().any(|p| tiles.contains(&p.entry))
+        {
+            self.hover_tile(None, (0, 0), cx);
+            self.stop_unwanted_tiles(cx);
+        }
+    }
+
+    /// Applies an automatic NSFW flag when not manually overridden.
+    pub(crate) fn maybe_auto_flag_nsfw(&mut self, id: i64, keep: bool, cx: &mut Context<Self>) {
+        if !self.lib.apply_auto_nsfw(id, true) {
+            return;
+        }
+        if keep {
+            self.save(Mark::AutoNsfw(id, true));
+        }
+        if let Some(i) = self.lib.find_id(id) {
+            self.invalidate_nsfw_tiles(&[i], cx);
+        }
+        if self.settings.hide_nsfw {
+            self.reshow();
+        }
+    }
+
+    /// Manually toggles entry `i` between `ManualNsfw` and `ManualSfw` (and
+    /// syncs paired RAW files while stacked).
+    pub(crate) fn toggle_nsfw(&mut self, i: usize, cx: &mut Context<Self>) -> Option<crate::nsfw::NsfwState> {
+        let (id, state) = self.lib.toggle_nsfw(i)?;
+        self.save(Mark::Nsfw(id, Some(state)));
+        let mut affected = vec![i];
+        for raw in self.raws_with(i) {
+            if let Some((raw_id, _)) = self.lib.set_nsfw(raw, Some(state)) {
+                self.save(Mark::Nsfw(raw_id, Some(state)));
+                affected.push(raw);
+            }
+        }
+        self.invalidate_nsfw_tiles(&affected, cx);
+        if self.settings.hide_nsfw {
+            self.recompute_keeping_place();
+        }
+        cx.notify();
+        Some(state)
+    }
+
+    /// Toggles per-item NSFW thumbnail blur and preview suppression.
+    pub(crate) fn toggle_blur_nsfw(&mut self, cx: &mut Context<Self>) {
+        self.settings.blur_nsfw ^= true;
+        self.hover_tile(None, (0, 0), cx);
+        self.stop_unwanted_tiles(cx);
+        self.ambient_for = None;
+        if self.settings.blur_nsfw
+            && let Some(sel) = self.selected
+            && self.lib.is_nsfw(sel)
+        {
+            self.ambient_missing = false;
+            crate::render_images::clear_image(self.ambient.take(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Toggles global exclusion of NSFW-flagged items from grid and counts.
+    pub(crate) fn toggle_hide_nsfw(&mut self, cx: &mut Context<Self>) {
+        self.settings.hide_nsfw ^= true;
+        self.lib.set_hide_nsfw(self.settings.hide_nsfw);
+        self.recompute_keeping_place();
+        self.ambient_for = None;
+        cx.notify();
     }
 }

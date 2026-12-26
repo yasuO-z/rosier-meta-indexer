@@ -104,6 +104,64 @@ impl Rosier {
         // The box handles its own keys (Esc, Enter) before this.
         // A dialog opened while the box had the keys takes them back.
         let covered = self.dialog_open();
+        if let Some(dialog) = &self.filter_dialog {
+            if dialog.has_focus(window, cx) {
+                return;
+            }
+            match key {
+                "escape" => self.close_filter_dialog(cx),
+                "enter" => self.apply_filter_dialog(cx),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(dialog) = &self.models_dialog {
+            if dialog.has_focus(window, cx) {
+                return;
+            }
+            if key == "escape" {
+                self.close_models_dialog(cx);
+            }
+            return;
+        }
+        if let Some(dialog) = &self.prompts_dialog {
+            if dialog.has_focus(window, cx) {
+                return;
+            }
+            if key == "escape" {
+                self.close_prompts_dialog(cx);
+            }
+            return;
+        }
+        if self.saved_query_dialog.is_some() {
+            if self.saved_query_dialog_input.read(cx).is_focused(window) {
+                return;
+            }
+            match key {
+                "escape" => self.close_saved_query_dialog(cx),
+                "enter" => self.confirm_saved_query_dialog(cx),
+                _ => {}
+            }
+            return;
+        }
+        if self.tag_dialog.is_some() {
+            if self.tag_dialog_input.read(cx).is_focused(window) {
+                return;
+            }
+            match key {
+                "escape" => self.close_tag_dialog(cx),
+                "enter" => self.confirm_tag_dialog(cx),
+                _ => {}
+            }
+            return;
+        }
+        if self.inspector_tag_input.read(cx).is_focused(window) || self.bulk_tag_input.read(cx).is_focused(window) {
+            if covered {
+                window.focus(&self.focus, cx);
+            } else {
+                return;
+            }
+        }
         if self.search.read(cx).is_focused(window) {
             if covered {
                 window.focus(&self.focus, cx);
@@ -132,12 +190,59 @@ impl Rosier {
         if self.screen == Screen::Browse
             && key == "f"
             && shortcut(mods)
+            && mods.shift
+            && !self.menu_open()
+            && !self.show_help
+            && self.confirm_remove.is_none()
+            && self.folder_menu.is_none()
+        {
+            self.open_filter_dialog(cx);
+            return;
+        }
+        if self.screen == Screen::Browse
+            && key == "p"
+            && shortcut(mods)
+            && mods.shift
+            && !self.menu_open()
+            && !self.show_help
+            && self.confirm_remove.is_none()
+            && self.folder_menu.is_none()
+        {
+            self.open_prompts_dialog(cx);
+            return;
+        }
+        if self.screen == Screen::Browse
+            && key == "m"
+            && shortcut(mods)
+            && mods.shift
+            && !self.menu_open()
+            && !self.show_help
+            && self.confirm_remove.is_none()
+            && self.folder_menu.is_none()
+        {
+            self.open_models_dialog(cx);
+            return;
+        }
+        if self.screen == Screen::Browse
+            && key == "f"
+            && shortcut(mods)
             && !self.menu_open()
             && !self.show_help
             && self.confirm_remove.is_none()
             && self.folder_menu.is_none()
         {
             self.focus_search(window, cx);
+            return;
+        }
+        if self.screen == Screen::Browse
+            && key == "a"
+            && shortcut(mods)
+            && !self.menu_open()
+            && !self.show_help
+            && self.confirm_remove.is_none()
+            && self.folder_menu.is_none()
+        {
+            self.select_all(cx);
             return;
         }
         // Keys that turn something on and off act once for each press. Held
@@ -219,7 +324,7 @@ impl Rosier {
         // The library scrolled away from the selection: the first F, Enter
         // or Ctrl+digit selects a tile in view (as the arrows do), so it
         // never acts on a file off screen.
-        let acts_on_selection = (!mods.modified() && (key == "f" || key == "enter"))
+        let acts_on_selection = (!mods.modified() && (key == "f" || key == "n" || key == "enter"))
             || (shortcut(mods) && key.parse::<u8>().is_ok_and(|n| n <= 5));
         if self.screen == Screen::Browse && acts_on_selection && self.select_in_view() {
             cx.notify();
@@ -315,7 +420,16 @@ impl Rosier {
                     self.toggle_favorite(i, cx);
                 }
             }
+            (Screen::Browse, "n") if !mods.modified() => {
+                if let Some(i) = self.selected {
+                    self.toggle_nsfw(i, cx);
+                }
+            }
             (Screen::Browse, "escape") => {
+                if !self.selected_set.is_empty() {
+                    self.clear_selection(cx);
+                    return;
+                }
                 if self.picking_for.is_some() || self.panes.iter().any(|p| p.source.is_some()) {
                     self.go_split(cx);
                 }
@@ -330,6 +444,7 @@ impl Rosier {
             }
             (_, "4") => self.set_split(4, cx),
             (_, "p") => self.toggle_pip(cx),
+            (Screen::Browse, "i") if !mods.modified() => self.toggle_inspector(cx),
             (Screen::Split, "i") => self.toggle_info(cx),
             (Screen::Split, "o") if !mods.modified() => self.toggle_clipping(cx),
             (Screen::Split, "y") => self.toggle_sync_view(cx),
@@ -365,6 +480,14 @@ impl Rosier {
             (Screen::Split, "f") if !mods.modified() => {
                 if let Some(i) = self.mark_target(f) {
                     self.toggle_favorite(i, cx);
+                }
+            }
+            (Screen::Split, "n") if !mods.modified() => {
+                if let Some(i) = self.mark_target(f)
+                    && let Some(state) = self.toggle_nsfw(i, cx)
+                {
+                    let note = i18n::t(if state.is_nsfw() { "note.nsfw_on" } else { "note.nsfw_off" }).to_string();
+                    self.note_key(f, note, cx);
                 }
             }
             // Vertical scroll: the arrows move the column a little.

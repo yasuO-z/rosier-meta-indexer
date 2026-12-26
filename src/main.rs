@@ -19,6 +19,7 @@ mod comic_info;
 mod corrupt_tests;
 mod crop;
 mod db;
+mod debug_log;
 mod decoder;
 mod desktop;
 mod dirs;
@@ -47,8 +48,10 @@ mod loose_page;
 mod media;
 mod memory;
 mod meta;
+mod models;
 mod motion;
 mod mpv;
+mod nsfw;
 #[cfg(feature = "devtools")]
 mod optrace;
 mod orient;
@@ -60,17 +63,20 @@ mod pngscale;
 mod pointer;
 mod prefs;
 mod privacy;
+mod prompts;
 mod query;
 mod rarset;
 mod recent;
 mod render_images;
 mod resize;
+mod saved_query;
 mod search;
 mod session;
 mod solid;
 mod sphere;
 mod stacks;
 mod strip;
+mod tags;
 #[cfg(test)]
 mod test_dir;
 #[cfg(test)]
@@ -89,16 +95,22 @@ mod ui_app_menu;
 mod ui_browse;
 mod ui_controls;
 mod ui_filmstrip;
+mod ui_filter;
 mod ui_help;
+mod ui_inspector;
 mod ui_lock;
 mod ui_menus;
+mod ui_models;
 mod ui_onboard;
+mod ui_prompts;
 mod ui_recent;
 mod ui_remove;
+mod ui_saved_query;
 mod ui_scrollbar;
 mod ui_secret;
 mod ui_settings;
 mod ui_split;
+mod ui_tags;
 #[cfg(test)]
 mod ui_tests;
 mod video;
@@ -130,7 +142,28 @@ enum Command {
     Open(Vec<PathBuf>),
 }
 
+/// Splits out `--debug` before any literal `"--"` separator.
+fn strip_debug_flag(args: Vec<std::ffi::OsString>) -> (bool, Vec<std::ffi::OsString>) {
+    let mut debug = false;
+    let mut literal = false;
+    let mut rest = Vec::with_capacity(args.len());
+    for arg in args {
+        if !literal && arg == "--" {
+            literal = true;
+            rest.push(arg);
+            continue;
+        }
+        if !literal && arg == "--debug" {
+            debug = true;
+            continue;
+        }
+        rest.push(arg);
+    }
+    (debug, rest)
+}
+
 fn parse_args(args: Vec<std::ffi::OsString>) -> anyhow::Result<Command> {
+    let (_, args) = strip_debug_flag(args);
     let first = args.first().and_then(|s| s.to_str());
     match first {
         Some("-h" | "--help") if args.len() == 1 => return Ok(Command::Help(None)),
@@ -219,7 +252,19 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         };
     }
-    env_logger::init();
+    let (debug, args) = strip_debug_flag(args);
+    if debug {
+        debug_log::enable();
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("rosier=debug"))
+            .format_timestamp_millis()
+            .init();
+        debug_log::log_fmt(
+            "startup",
+            format_args!("rosier {} debug logging enabled (args={args:?})", env!("CARGO_PKG_VERSION")),
+        );
+    } else {
+        env_logger::init();
+    }
     #[cfg(target_os = "linux")]
     graphics::prefer_gl_without_gpu();
     // Argument errors in JSON mode still produce one JSON value.
@@ -294,7 +339,7 @@ fn start(args: Vec<std::ffi::OsString>) -> anyhow::Result<u8> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(ui::titlebar_options()),
                 window_decorations: Some(ui::decorations()),
-                app_id: Some("rosier".into()),
+                app_id: Some("rosier-meta-indexer".into()),
                 window_background: if theme::glass_window() {
                     gpui::WindowBackgroundAppearance::Blurred
                 } else {

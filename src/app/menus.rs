@@ -64,7 +64,12 @@ impl Rosier {
             PaneMenu::Tracks => self.panes.get(ix).is_some_and(|p| p.video.is_some()),
             _ => true,
         });
-        self.folder_menu.is_some() || self.recent_menu.is_some() || self.top_more || of_pane
+        self.folder_menu.is_some()
+            || self.tag_menu.is_some()
+            || self.saved_query_menu.is_some()
+            || self.recent_menu.is_some()
+            || self.top_more
+            || of_pane
     }
 
     /// Closes the menus the screen, `width` wide, has no place for. Left
@@ -74,6 +79,8 @@ impl Rosier {
         // viewer.
         if self.screen != Screen::Browse {
             self.folder_menu = None;
+            self.tag_menu = None;
+            self.saved_query_menu = None;
         }
         if self.screen != Screen::Split {
             self.pane_menu = None;
@@ -92,6 +99,8 @@ impl Rosier {
     pub(crate) fn close_menus(&mut self) -> bool {
         let open = self.menu_open() || self.layout_open;
         self.folder_menu = None;
+        self.tag_menu = None;
+        self.saved_query_menu = None;
         self.recent_menu = None;
         self.layout_open = false;
         self.pane_menu = None;

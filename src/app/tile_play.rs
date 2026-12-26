@@ -200,10 +200,21 @@ impl Rosier {
         }
     }
 
+    /// The blur size to apply to tile `i`.
+    fn tile_blur(&self, i: usize) -> Option<u32> {
+        self.settings.blur_for(self.lib.is_nsfw(i))
+    }
+
+    /// Whether preview playback is suppressed for tile `i` because it is NSFW
+    /// and NSFW blur is active.
+    fn nsfw_play_blocked(&self, i: usize) -> bool {
+        self.settings.blur_nsfw && self.lib.is_nsfw(i)
+    }
+
     /// The picture tile `i` shows now while it plays or flips.
     pub(crate) fn tile_frame(&self, i: usize) -> Option<&Arc<RenderImage>> {
         // One started before the thumbnails were blurred shows what they hide.
-        let blur = self.settings.blur();
+        let blur = self.tile_blur(i);
         self.tile_plays().find(|p| p.entry == i && p.blur == blur)?.frame.as_ref()
     }
 
@@ -246,6 +257,7 @@ impl Rosier {
         let i = i.filter(|&i| {
             let kind = self.lib.entries.get(i).map(|e| e.kind);
             kind.is_some_and(|kind| self.tile_motion(kind) != TileMotion::Never)
+                && !self.nsfw_play_blocked(i)
                 && !(by_itself(self, i) && self.moving_tiles.still.contains(&i))
         });
         self.tile_hovered = i;
@@ -331,7 +343,8 @@ impl Rosier {
             self.moving_tiles.still.clear();
         }
         let wanted = |this: &Self, p: &TilePlay| {
-            on && this.lib.entries.get(p.entry).is_some_and(|e| this.moves_by_itself(e.kind))
+            on && !this.nsfw_play_blocked(p.entry)
+                && this.lib.entries.get(p.entry).is_some_and(|e| this.moves_by_itself(e.kind))
         };
         self.keep_tiles(wanted, cx);
     }
@@ -395,8 +408,8 @@ impl Rosier {
         // One drawn at another size by now starts again.
         self.keep_tiles(
             |this, p| {
-                let as_drawn = p.px == this.tile_size_of(p.entry).1 && p.blur == this.settings.blur();
-                as_drawn && !this.moving_tiles.still.contains(&p.entry)
+                let as_drawn = p.px == this.tile_size_of(p.entry).1 && p.blur == this.tile_blur(p.entry);
+                as_drawn && !this.moving_tiles.still.contains(&p.entry) && !this.nsfw_play_blocked(p.entry)
             },
             cx,
         );
@@ -426,7 +439,9 @@ impl Rosier {
         let waiting: Vec<Waiting> = shown
             .iter()
             .copied()
-            .filter(|&i| of_kind(i) && !tiles.still.contains(&i) && (!making || Some(i) == pointed))
+            .filter(|&i| {
+                of_kind(i) && !self.nsfw_play_blocked(i) && !tiles.still.contains(&i) && (!making || Some(i) == pointed)
+            })
             .filter(|&i| tiles.plays.iter().all(|p| p.entry != i))
             .map(|i| Waiting { entry: i, takes: takes(i), since: tiles.ended.get(&i).map(|&at| now.wrapping_sub(at)) })
             .collect();
@@ -453,7 +468,7 @@ impl Rosier {
     fn new_play(&mut self, entry: usize, px: (u32, u32)) -> TilePlay {
         self.moving_tiles.ids += 1;
         let (id, since) = (self.moving_tiles.ids, self.ticks);
-        TilePlay { entry, id, since, px, blur: self.settings.blur(), video: None, frame: None, pages: Vec::new() }
+        TilePlay { entry, id, since, px, blur: self.tile_blur(entry), video: None, frame: None, pages: Vec::new() }
     }
 
     fn start_play(&mut self, id: u64, cx: &mut Context<Self>) {

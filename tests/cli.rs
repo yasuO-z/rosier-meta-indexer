@@ -21,7 +21,7 @@ impl Sandbox {
         Self { root, db }
     }
     fn run(&self, args: &[&OsStr], code: i32) -> Output {
-        let out = Command::new(env!("CARGO_BIN_EXE_rosier"))
+        let out = Command::new(env!("CARGO_BIN_EXE_rosier-meta-indexer"))
             .args(args)
             .env("ROSIER_DB", &self.db)
             .env("XDG_CACHE_HOME", self.root.join("cache"))
@@ -370,7 +370,8 @@ fn paths_with_controls_and_non_utf8_round_trip_and_symlinks_share_locks() {
     symlink(&s.db, &alias).unwrap();
     let lock = s.lock();
     lock.lock_shared().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_rosier")).arg("scan").env("ROSIER_DB", &alias).output().unwrap();
+    let result =
+        Command::new(env!("CARGO_BIN_EXE_rosier-meta-indexer")).arg("scan").env("ROSIER_DB", &alias).output().unwrap();
     assert_eq!(result.status.code(), Some(4));
     drop(lock);
     // Linux file systems take any bytes; APFS refuses names that are not UTF-8.
@@ -385,7 +386,7 @@ fn paths_with_controls_and_non_utf8_round_trip_and_symlinks_share_locks() {
 #[test]
 fn cache_counts_and_read_only_schema_errors() {
     let s = Sandbox::new();
-    let cache = s.folder("cache/rosier/square-320");
+    let cache = s.folder("cache/rosier-meta-indexer/square-320");
     std::fs::write(cache.join("one"), b"abc").unwrap();
     std::fs::write(cache.join("two"), b"12345").unwrap();
     let info = s.text(&["info".as_ref(), "--json".as_ref()], 0);

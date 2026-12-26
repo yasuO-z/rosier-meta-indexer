@@ -11,9 +11,9 @@ cd "$(dirname "$0")/../.."
 tag=$1
 target=$2
 mpv=$3
-exe=${4:-target/release/rosier.exe}
+exe=${4:-target/release/rosier-meta-indexer.exe}
 
-name="rosier-${tag}-${target}"
+name="rosier-meta-indexer-${tag}-${target}"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 bash packaging/windows/stage.sh "$stage/$name" "$mpv" "$exe"

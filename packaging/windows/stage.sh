@@ -6,7 +6,7 @@ dest=$1
 mpv=$2
 exe=$3
 mkdir -p "$dest"
-cp "$exe" "$dest/rosier.exe"
+cp "$exe" "$dest/rosier-meta-indexer.exe"
 cp "$mpv/libmpv-2.dll" "$mpv/LIBMPV.txt" "$dest/"
 cp LICENSE CHANGELOG.md "$dest/"
 [ -f README.md ] && cp README.md "$dest/"

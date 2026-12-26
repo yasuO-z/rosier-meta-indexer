@@ -45,8 +45,6 @@ jobs:
     uses: ./.github/workflows/build-artifacts.yml
     with:
       tag: ${{ github.ref_name }}
-    secrets:
-      APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
 
   # ── 3. CycloneDX SBOM of the crates in the program ──────────────────
   sbom:
@@ -72,14 +70,14 @@ jobs:
       - name: Write the SBOM
         run: |
           cargo cyclonedx --format json --features vendored-turbojpeg --target all \
-            --spec-version 1.5 --override-filename "rosier-${GITHUB_REF_NAME}-sbom.cdx"
-          test -s "rosier-${GITHUB_REF_NAME}-sbom.cdx.json"
+            --spec-version 1.5 --override-filename "rosier-meta-indexer-${GITHUB_REF_NAME}-sbom.cdx"
+          test -s "rosier-meta-indexer-${GITHUB_REF_NAME}-sbom.cdx.json"
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
-          path: rosier-${{ github.ref_name }}-sbom.cdx.json
+          path: rosier-meta-indexer-${{ github.ref_name }}-sbom.cdx.json
           if-no-files-found: error
 
   # ── 4. Checksums, signature and attestation ─────────────────────────
@@ -114,37 +112,31 @@ jobs:
           name: sbom
           path: dist
 
-      # The public key the Alpine packages are signed with, for
-      # /etc/apk/keys.
-      - name: Add the Alpine signing key
-        run: cp packaging/linux/rosier-apk.rsa.pub dist/
-
       - name: Check that every platform is there
         run: |
           for f in \
-            "rosier-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz" \
-            "rosier-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.deb" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.deb" \
-            "rosier-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.rpm" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.rpm" \
-            "rosier-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.AppImage" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.AppImage" \
-            "rosier-${GITHUB_REF_NAME}-x86_64-alpine-linux-musl.apk" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-alpine-linux-musl.apk" \
-            "rosier-${GITHUB_REF_NAME}-x86_64-pc-windows-msvc.zip" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-pc-windows-msvc.zip" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-apple-darwin.zip" \
-            "rosier-${GITHUB_REF_NAME}-aarch64-apple-darwin.dmg" \
-            "rosier-apk.rsa.pub" \
-            "rosier-${GITHUB_REF_NAME}-sbom.cdx.json"; do
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.deb" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.deb" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.rpm" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.rpm" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.AppImage" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.AppImage" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-alpine-linux-musl.apk" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-alpine-linux-musl.apk" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-pc-windows-msvc.zip" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-pc-windows-msvc.zip" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-apple-darwin.zip" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-apple-darwin.dmg" \
+            "rosier-meta-indexer-${GITHUB_REF_NAME}-sbom.cdx.json"; do
             test -s "dist/${f}" || { echo "::error::missing ${f}"; exit 1; }
           done
 
       - name: Write checksums.txt
         working-directory: dist
         run: |
-          sha256sum -- rosier-* > checksums.txt
+          sha256sum -- rosier-meta-indexer-* > checksums.txt
           cat checksums.txt
           sha256sum --check checksums.txt
 
@@ -160,7 +152,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/rosier-*
+            dist/rosier-meta-indexer-*
             dist/checksums.txt
 
       # Subjects of the SLSA provenance: everything published except the
@@ -170,7 +162,7 @@ jobs:
         working-directory: dist
         run: |
           set -o pipefail
-          echo "hashes=$(sha256sum -- rosier-* checksums.txt | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum -- rosier-meta-indexer-* checksums.txt | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Write the release notes
         run: .github/scripts/release-notes.sh "${GITHUB_REF_NAME}" > dist/release-notes.md
@@ -196,7 +188,7 @@ jobs:
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
       base64-subjects: ${{ needs.prepare.outputs.hashes }}
-      provenance-name: rosier-${{ github.ref_name }}.intoto.jsonl
+      provenance-name: rosier-meta-indexer-${{ github.ref_name }}.intoto.jsonl
       upload-assets: false
 
   # ── 6. The GitHub Release ───────────────────────────────────────────
@@ -219,7 +211,7 @@ jobs:
           name: ${{ needs.provenance.outputs.provenance-name }}
           path: dist
 
-      - name: Create the GitHub Release
+      - name: Create the draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -228,121 +220,8 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
+            --draft \
             --title "${GITHUB_REF_NAME}" \
             --notes-file dist/release-notes.md \
             "${prerelease[@]}" \
-            dist/rosier-* dist/checksums.txt dist/checksums.txt.sigstore.json
-
-  # ── 7. crates.io ────────────────────────────────────────────────────
-  # Last: a version on crates.io cannot be taken back. Trusted publishing
-  # (no stored token): crates.io must list this repository and release.yml
-  # as a trusted publisher of the rosier crate.
-  crate:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up the build
-        uses: ./.github/actions/setup-build
-
-      # cargo publish builds the packaged crate as a user's cargo install
-      # does: without the vendored-turbojpeg feature, against the system
-      # libturbojpeg.
-      - name: Install libturbojpeg
-        run: sudo apt-get install -y --no-install-recommends libturbojpeg0-dev
-
-      - name: Authenticate to crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish
-        run: cargo publish --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-
-  # ── 8. Homebrew ─────────────────────────────────────────────────────
-  # The cask in nao1215/homebrew-tap, written from this release's own
-  # checksums so it cannot drift from what was published.
-  homebrew:
-    needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Download the checksums
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --pattern checksums.txt
-
-      - name: Write the cask
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          sum() { awk -v f="rosier-${GITHUB_REF_NAME}-$1-apple-darwin.zip" '$2 == f { print $1 }' checksums.txt; }
-          arm=$(sum aarch64)
-          [ -n "${arm}" ] || { echo "::error::macOS archive missing from checksums.txt"; exit 1; }
-          cat > rosier.rb <<CASK
-          cask "rosier" do
-            version "${version}"
-
-            sha256 "${arm}"
-            url "https://github.com/nao1215/rosier/releases/download/v#{version}/rosier-v#{version}-aarch64-apple-darwin.zip"
-
-            name "Rosier"
-            desc "Fast viewer for huge folders of pictures and videos"
-            homepage "https://github.com/nao1215/rosier"
-
-            # Apple silicon only: Homebrew no longer builds Intel libmpv.
-            depends_on arch: :arm64
-
-            livecheck do
-              skip "Updated by the release workflow."
-            end
-
-            app "Rosier.app"
-
-            # Not notarized: without this, macOS refuses to open it.
-            postflight_steps do
-              run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Rosier.app"]
-            end
-
-            zap trash: [
-              "~/.local/share/rosier",
-              "~/.cache/rosier",
-            ]
-          end
-          CASK
-          sed -i 's/^          //' rosier.rb
-          ruby -c rosier.rb
-          cat rosier.rb
-
-      - name: Checkout the tap
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: nao1215/homebrew-tap
-          path: homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-
-      - name: Commit and push the cask
-        run: |
-          mkdir -p homebrew-tap/Casks
-          mv rosier.rb homebrew-tap/Casks/rosier.rb
-          cd homebrew-tap
-          if [ -z "$(git status --short -- Casks/rosier.rb)" ]; then
-            echo "The cask is up to date."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/rosier.rb
-          git commit -m "Update rosier cask for ${GITHUB_REF_NAME}"
-          git push
+            dist/rosier-meta-indexer-* dist/checksums.txt dist/checksums.txt.sigstore.json

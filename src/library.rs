@@ -509,6 +509,14 @@ pub struct Snapshot {
     pub favorites: Vec<i64>,
     pub excluded: Vec<PathBuf>,
     pub hidden: HashSet<i64>,
+    pub nsfw: HashMap<i64, crate::nsfw::NsfwState>,
+    pub tags: Vec<crate::tags::Tag>,
+    pub item_tags: HashMap<i64, Vec<i64>>,
+    pub saved_queries: Vec<crate::saved_query::SavedQuery>,
+    pub model_folders: Vec<crate::models::ModelFolder>,
+    pub local_models: Vec<crate::models::LocalModel>,
+    pub civitai_cache: HashMap<String, crate::models::civitai::CivitaiInfo>,
+    pub ai_meta: HashMap<i64, crate::query::ItemMeta>,
     pub watch: HashMap<i64, Watch>,
     pub heat: HashMap<i64, Vec<f32>>,
     pub loops: HashMap<i64, (f64, f64)>,
@@ -539,6 +547,32 @@ pub struct Library {
     /// Files hidden or shown again since the grid last changed list. They stay
     /// where they are until then, so a tile does not vanish under the pointer.
     pub lingering: HashSet<i64>,
+    /// NSFW classifications by item id (manual NSFW, auto NSFW, manual SFW).
+    pub nsfw: HashMap<i64, crate::nsfw::NsfwState>,
+    /// Whether NSFW-flagged items are excluded from the library lists and counts.
+    pub hide_nsfw: bool,
+    /// User-defined tags sorted case-insensitively by name.
+    pub tags: Vec<crate::tags::Tag>,
+    /// Tag ids attached to each item id (sorted ascending).
+    pub item_tags: HashMap<i64, Vec<i64>>,
+    /// Next temporary negative id for optimistically created tags.
+    next_temp_tag_id: i64,
+    /// Set when tags were created/renamed/deleted since the last database read arrived.
+    tags_touched: bool,
+    /// Saved search and filter queries ordered case-insensitively by name.
+    pub saved_queries: Vec<crate::saved_query::SavedQuery>,
+    /// Next temporary negative id for optimistically created saved queries.
+    next_temp_query_id: i64,
+    /// Set when saved queries changed since the last database read arrived.
+    saved_queries_touched: bool,
+    /// Configured local AI model folders.
+    pub model_folders: Vec<crate::models::ModelFolder>,
+    /// Scanned local model records used for UI display and `model:` hash resolution.
+    pub local_models: Vec<crate::models::LocalModel>,
+    /// Cached opt-in Civitai metadata keyed by lowercase hash (SHA256 / AutoV2).
+    pub civitai_cache: HashMap<String, crate::models::civitai::CivitaiInfo>,
+    /// Set when local model folders/models changed since the last database read arrived.
+    pub models_touched: bool,
     /// Stars (1 to 5) of rated files, by item id.
     pub ratings: HashMap<i64, u8>,
     /// Files whose stars, favorite, hidden state or A-B loop changed since the last
@@ -556,6 +590,8 @@ pub struct Library {
     reads: usize,
     /// When pictures were taken (0: no date in the file), by item id.
     pub taken: HashMap<i64, i64>,
+    /// Lightweight structured AI metadata kept in memory for instant filtering.
+    pub ai_meta: HashMap<i64, crate::query::ItemMeta>,
     /// What the search compares of each picture's prompt (empty: it has none),
     /// by item id. Read once prompts are searched, not with the library.
     pub prompts: HashMap<i64, Box<str>>,
@@ -596,6 +632,16 @@ pub struct Library {
 
 pub use crate::db::BookShift;
 use crate::recent::Recent;
+
+/// Hybrid filter bundle passed to `Library::shown_matching_filtered`.
+#[derive(Clone, Copy)]
+pub struct ViewFilter<'a> {
+    pub query: &'a crate::query::Query,
+    pub filter: Option<&'a crate::query::SearchFilter>,
+    pub tag_ids: &'a [i64],
+    pub tag_mode: crate::tags::TagMode,
+    pub node_matches: Option<&'a HashSet<i64>>,
+}
 
 /// Where a pane takes its items from.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -647,6 +693,9 @@ impl Library {
         self.touched.retain(|id| !ids.contains(id));
         self.noted.retain(|id| !ids.contains(id));
         self.prompts.retain(|id, _| !ids.contains(id));
+        self.nsfw.retain(|id, _| !ids.contains(id));
+        self.item_tags.retain(|id, _| !ids.contains(id));
+        self.ai_meta.retain(|id, _| !ids.contains(id));
     }
 
     /// Takes everything a database read gave.
@@ -677,6 +726,14 @@ impl Library {
             } else {
                 s.hidden.remove(&id);
             }
+            match self.nsfw.get(&id) {
+                Some(&state) => s.nsfw.insert(id, state),
+                None => s.nsfw.remove(&id),
+            };
+            match self.item_tags.get(&id) {
+                Some(tags) if !tags.is_empty() => s.item_tags.insert(id, tags.clone()),
+                _ => s.item_tags.remove(&id),
+            };
         }
         // The favorites keep their order: one given stars stays in its place,
         // and those added since go last, in the order they were added.
@@ -685,6 +742,8 @@ impl Library {
         s.favorites
             .extend(self.favorites.iter().filter(|&&id| kept(id) && touched.contains(&id) && !read.contains(&id)));
         keep_ids(&mut self.ratings, &mut s.ratings);
+        keep_ids(&mut self.nsfw, &mut s.nsfw);
+        keep_ids(&mut self.item_tags, &mut s.item_tags);
         // So do places. A length only the read has is taken.
         for id in std::mem::take(&mut self.noted) {
             if let Some(&now) = self.watch.get(&id) {
@@ -709,6 +768,28 @@ impl Library {
         self.recent.merge(s.recent);
         // Before the index: it leaves them out of the counts.
         self.hidden = s.hidden;
+        self.nsfw = s.nsfw;
+        self.item_tags = s.item_tags;
+        if !(self.tags_touched || self.tags.iter().any(|t| t.id < 0)) {
+            self.tags = s.tags;
+        }
+        if self.reads == 0 {
+            self.tags_touched = false;
+        }
+        if !(self.saved_queries_touched || self.saved_queries.iter().any(|q| q.id < 0)) {
+            self.saved_queries = s.saved_queries;
+        }
+        if self.reads == 0 {
+            self.saved_queries_touched = false;
+        }
+        if !self.models_touched {
+            self.model_folders = s.model_folders;
+            self.local_models = s.local_models;
+            self.civitai_cache = s.civitai_cache;
+        }
+        if self.reads == 0 {
+            self.models_touched = false;
+        }
         // The read has no prompts. Those here stay with the files they were
         // read from, as an id may be another file's now.
         let mut prompts = std::mem::take(&mut self.prompts);
@@ -718,6 +799,7 @@ impl Library {
             old.zip(new).is_some_and(|(old, new)| old.path == new.path && old.same_version(new))
         });
         self.prompts = prompts;
+        self.ai_meta = s.ai_meta;
         self.replace(s.sources, s.index, s.favorites, s.excluded);
         self.watch = s.watch;
         self.heat = s.heat;
@@ -769,6 +851,7 @@ impl Library {
         for id in &stats.changed_ids {
             self.taken.remove(id);
             self.prompts.remove(id);
+            self.ai_meta.remove(id);
             self.shapes.remove(id);
             self.watch.remove(id);
             self.heat.remove(id);
@@ -784,9 +867,13 @@ impl Library {
         self.favorite_set.retain(|id| !ids.contains(id));
         self.hidden.retain(|id| !ids.contains(id));
         self.lingering.retain(|id| !ids.contains(id));
+        self.nsfw.retain(|id, _| !ids.contains(id));
+        self.item_tags.retain(|id, _| !ids.contains(id));
+        self.ai_meta.retain(|id, _| !ids.contains(id));
         self.ratings.retain(|id, _| !ids.contains(id));
         self.taken.retain(|id, _| !ids.contains(id));
         self.prompts.retain(|id, _| !ids.contains(id));
+        self.ai_meta.retain(|id, _| !ids.contains(id));
         self.shapes.retain(|id, _| !ids.contains(id));
         self.watch.retain(|id, _| !ids.contains(id));
         self.heat.retain(|id, _| !ids.contains(id));
@@ -810,9 +897,15 @@ impl Library {
         self.source_counts = source_counts;
         self.side_folders = side_folders;
         self.favorite_set = self.favorites.iter().copied().collect();
-        // The sidebar counts leave hidden files out.
-        let hidden: Vec<usize> = self.hidden.iter().filter_map(|id| self.id_index.get(id).copied()).collect();
-        for i in hidden {
+        // The sidebar counts leave hidden files (and hidden NSFW files) out,
+        // subtracting each item at most once.
+        let mut out: HashSet<usize> = self.hidden.iter().filter_map(|id| self.id_index.get(id).copied()).collect();
+        if self.hide_nsfw {
+            out.extend(
+                self.nsfw.iter().filter(|(_, st)| st.is_nsfw()).filter_map(|(id, _)| self.id_index.get(id).copied()),
+            );
+        }
+        for i in out {
             self.count(i, false);
         }
     }
@@ -868,11 +961,363 @@ impl Library {
         self.entries.get(i).is_some_and(|e| self.hidden.contains(&e.id))
     }
 
+    pub fn nsfw_state(&self, i: usize) -> Option<crate::nsfw::NsfwState> {
+        self.entries.get(i).and_then(|e| self.nsfw.get(&e.id).copied())
+    }
+
+    pub fn is_nsfw(&self, i: usize) -> bool {
+        self.nsfw_state(i).is_some_and(crate::nsfw::NsfwState::is_nsfw)
+    }
+
+    fn is_nsfw_id(&self, id: i64) -> bool {
+        self.nsfw.get(&id).is_some_and(|s| s.is_nsfw())
+    }
+
+    fn counted_out(&self, i: usize) -> bool {
+        self.is_hidden(i) || (self.hide_nsfw && self.is_nsfw(i))
+    }
+
+    /// Sets or clears entry `i`'s NSFW state and updates sidebar counts when
+    /// `hide_nsfw` is active.
+    pub fn set_nsfw(
+        &mut self,
+        i: usize,
+        state: Option<crate::nsfw::NsfwState>,
+    ) -> Option<(i64, Option<crate::nsfw::NsfwState>)> {
+        let id = self.entries.get(i)?.id;
+        let was_out = self.counted_out(i);
+        self.touched.insert(id);
+        match state {
+            Some(state) => {
+                self.nsfw.insert(id, state);
+            }
+            None => {
+                self.nsfw.remove(&id);
+            }
+        }
+        let now_out = self.counted_out(i);
+        if was_out != now_out {
+            self.count(i, !now_out);
+        }
+        Some((id, state))
+    }
+
+    /// Manually toggles entry `i` between `ManualNsfw` and `ManualSfw`.
+    pub fn toggle_nsfw(&mut self, i: usize) -> Option<(i64, crate::nsfw::NsfwState)> {
+        let next = crate::nsfw::NsfwState::toggle(self.nsfw_state(i));
+        let (id, state) = self.set_nsfw(i, Some(next))?;
+        Some((id, state?))
+    }
+
+    /// Applies an auto-NSFW match result for `id` without overriding manual
+    /// marks (`ManualNsfw` / `ManualSfw`). Returns whether `is_nsfw` changed.
+    pub fn apply_auto_nsfw(&mut self, id: i64, matched: bool) -> bool {
+        if self.nsfw.get(&id).is_some_and(|s| s.is_manual()) {
+            return false;
+        }
+        let idx = self.id_index.get(&id).copied();
+        let was_out = idx.is_some_and(|i| self.counted_out(i));
+        let changed = if matched {
+            self.nsfw.insert(id, crate::nsfw::NsfwState::AutoNsfw) != Some(crate::nsfw::NsfwState::AutoNsfw)
+        } else {
+            self.nsfw.remove(&id) == Some(crate::nsfw::NsfwState::AutoNsfw)
+        };
+        if changed && let Some(i) = idx {
+            let now_out = self.counted_out(i);
+            if was_out != now_out {
+                self.count(i, !now_out);
+            }
+        }
+        changed
+    }
+
+    /// Updates `hide_nsfw` and adjusts sidebar counts for non-hidden NSFW items.
+    pub fn set_hide_nsfw(&mut self, hide: bool) -> bool {
+        if self.hide_nsfw == hide {
+            return false;
+        }
+        self.hide_nsfw = hide;
+        let affected: Vec<usize> = self
+            .nsfw
+            .iter()
+            .filter(|(_, st)| st.is_nsfw())
+            .filter_map(|(id, _)| self.id_index.get(id).copied())
+            .filter(|&i| !self.is_hidden(i))
+            .collect();
+        for i in affected {
+            self.count(i, !hide);
+        }
+        true
+    }
+
+    pub fn tag_by_id(&self, tag_id: i64) -> Option<&crate::tags::Tag> {
+        self.tags.iter().find(|t| t.id == tag_id)
+    }
+
+    pub fn find_tag_by_name(&self, name: &str) -> Option<&crate::tags::Tag> {
+        self.tags.iter().find(|t| crate::tags::same_name(&t.name, name))
+    }
+
+    pub fn tags_of(&self, i: usize) -> Vec<&crate::tags::Tag> {
+        let Some(e) = self.entries.get(i) else { return Vec::new() };
+        let Some(ids) = self.item_tags.get(&e.id) else { return Vec::new() };
+        let mut out: Vec<&crate::tags::Tag> = ids.iter().filter_map(|&id| self.tag_by_id(id)).collect();
+        out.sort_by_key(|t| t.name.to_lowercase());
+        out
+    }
+
+    #[cfg(test)]
+    pub fn item_has_tag(&self, i: usize, tag_id: i64) -> bool {
+        self.entries.get(i).and_then(|e| self.item_tags.get(&e.id)).is_some_and(|ids| ids.contains(&tag_id))
+    }
+
+    fn sort_tags(&mut self) {
+        self.tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    }
+
+    /// Creates a local tag with a temporary negative id if none matches `name`
+    /// case-insensitively. Returns `(tag, created)`.
+    pub fn create_local_tag(&mut self, name: String) -> (crate::tags::Tag, bool) {
+        if let Some(existing) = self.find_tag_by_name(&name) {
+            return (existing.clone(), false);
+        }
+        self.next_temp_tag_id -= 1;
+        let tag = crate::tags::Tag { id: self.next_temp_tag_id, name };
+        self.tags.push(tag.clone());
+        self.sort_tags();
+        self.tags_touched = true;
+        (tag, true)
+    }
+
+    /// Replaces a temporary tag id with the real SQLite row id.
+    pub fn remap_tag_id(&mut self, temp_id: i64, real_id: i64) {
+        if temp_id == real_id {
+            return;
+        }
+        let already_exists = self.tags.iter().any(|t| t.id == real_id);
+        if already_exists {
+            self.tags.retain(|t| t.id != temp_id);
+        } else if let Some(tag) = self.tags.iter_mut().find(|t| t.id == temp_id) {
+            tag.id = real_id;
+        }
+        self.sort_tags();
+        for ids in self.item_tags.values_mut() {
+            if let Some(pos) = ids.iter().position(|&id| id == temp_id) {
+                ids[pos] = real_id;
+                ids.sort_unstable();
+                ids.dedup();
+            }
+        }
+    }
+
+    /// Renames `tag_id` in memory. Returns `false` if missing or another tag
+    /// already has the same name (case-insensitively).
+    pub fn rename_tag_local(&mut self, tag_id: i64, new_name: String) -> bool {
+        if self.tags.iter().any(|t| t.id != tag_id && crate::tags::same_name(&t.name, &new_name)) {
+            return false;
+        }
+        let Some(tag) = self.tags.iter_mut().find(|t| t.id == tag_id) else {
+            return false;
+        };
+        tag.name = new_name;
+        self.sort_tags();
+        self.tags_touched = true;
+        true
+    }
+
+    /// Removes `tag_id` from `tags` and every item association.
+    pub fn delete_tag_local(&mut self, tag_id: i64) -> bool {
+        let before = self.tags.len();
+        self.tags.retain(|t| t.id != tag_id);
+        let removed = self.tags.len() != before;
+        let mut affected = Vec::new();
+        for (&item_id, ids) in &mut self.item_tags {
+            let len = ids.len();
+            ids.retain(|&id| id != tag_id);
+            if ids.len() != len {
+                affected.push(item_id);
+            }
+        }
+        self.item_tags.retain(|_, ids| !ids.is_empty());
+        for item_id in affected {
+            self.touched.insert(item_id);
+        }
+        if removed {
+            self.tags_touched = true;
+        }
+        removed
+    }
+
+    /// Attaches `tag_id` to entry `i` if not already attached. Returns `Some(item_id)`
+    /// when changed.
+    pub fn add_tag_to(&mut self, i: usize, tag_id: i64) -> Option<i64> {
+        let id = self.entries.get(i)?.id;
+        let ids = self.item_tags.entry(id).or_default();
+        if ids.contains(&tag_id) {
+            return None;
+        }
+        ids.push(tag_id);
+        ids.sort_unstable();
+        self.touched.insert(id);
+        Some(id)
+    }
+
+    /// Detaches `tag_id` from entry `i`. Returns `Some(item_id)` when changed.
+    pub fn remove_tag_from(&mut self, i: usize, tag_id: i64) -> Option<i64> {
+        let id = self.entries.get(i)?.id;
+        let ids = self.item_tags.get_mut(&id)?;
+        let before = ids.len();
+        ids.retain(|&t| t != tag_id);
+        if ids.len() == before {
+            return None;
+        }
+        if ids.is_empty() {
+            self.item_tags.remove(&id);
+        }
+        self.touched.insert(id);
+        Some(id)
+    }
+
+    /// Listed item counts per tag under `kind`.
+    pub fn tag_counts(&self, kind: KindFilter) -> HashMap<i64, usize> {
+        let mut counts = HashMap::new();
+        for (&item_id, tag_ids) in &self.item_tags {
+            if !kept(item_id) {
+                continue;
+            }
+            let Some(&i) = self.id_index.get(&item_id) else { continue };
+            if !self.listed(i) {
+                continue;
+            }
+            let matches_kind = match kind {
+                KindFilter::All => true,
+                KindFilter::Photos => self.entries[i].kind == Kind::Image,
+                KindFilter::Videos => self.entries[i].kind == Kind::Video,
+                KindFilter::Books => self.entries[i].kind == Kind::Book,
+            };
+            if matches_kind {
+                for &tid in tag_ids {
+                    *counts.entry(tid).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn sort_saved_queries(&mut self) {
+        self.saved_queries
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    pub fn saved_query_by_id(&self, id: i64) -> Option<&crate::saved_query::SavedQuery> {
+        self.saved_queries.iter().find(|q| q.id == id)
+    }
+
+    #[cfg(test)]
+    pub fn find_saved_query_by_name(&self, name: &str) -> Option<&crate::saved_query::SavedQuery> {
+        self.saved_queries.iter().find(|q| crate::saved_query::same_name(&q.name, name))
+    }
+
+    /// Inserts or updates a saved query in memory. Returns the resulting query
+    /// and `Some(temp_id)` when a new optimistic negative id was allocated.
+    pub fn upsert_saved_query_local(
+        &mut self,
+        name: String,
+        payload: crate::saved_query::SavedQueryPayload,
+        now: i64,
+    ) -> (crate::saved_query::SavedQuery, Option<i64>) {
+        if let Some(existing) = self.saved_queries.iter_mut().find(|q| crate::saved_query::same_name(&q.name, &name)) {
+            existing.payload = payload;
+            existing.modified = now;
+            let cloned = existing.clone();
+            self.saved_queries_touched = true;
+            return (cloned, None);
+        }
+        self.next_temp_query_id -= 1;
+        let temp_id = self.next_temp_query_id;
+        let query = crate::saved_query::SavedQuery { id: temp_id, name, payload, created: now, modified: now };
+        self.saved_queries.push(query.clone());
+        self.sort_saved_queries();
+        self.saved_queries_touched = true;
+        (query, Some(temp_id))
+    }
+
+    /// Replaces a temporary saved query id with its persisted SQLite row id.
+    pub fn remap_saved_query_id(&mut self, temp_id: i64, real_id: i64) {
+        if temp_id == real_id {
+            return;
+        }
+        if self.saved_queries.iter().any(|q| q.id == real_id) {
+            self.saved_queries.retain(|q| q.id != temp_id);
+        } else if let Some(q) = self.saved_queries.iter_mut().find(|q| q.id == temp_id) {
+            q.id = real_id;
+        }
+        self.sort_saved_queries();
+    }
+
+    /// Renames a saved query in memory. Returns `false` if missing or another
+    /// query already has that name (case-insensitively).
+    pub fn rename_saved_query_local(&mut self, id: i64, new_name: String, now: i64) -> bool {
+        if self.saved_queries.iter().any(|q| q.id != id && crate::saved_query::same_name(&q.name, &new_name)) {
+            return false;
+        }
+        let Some(q) = self.saved_queries.iter_mut().find(|q| q.id == id) else {
+            return false;
+        };
+        q.name = new_name;
+        q.modified = now;
+        self.sort_saved_queries();
+        self.saved_queries_touched = true;
+        true
+    }
+
+    /// Removes a saved query in memory.
+    pub fn delete_saved_query_local(&mut self, id: i64) -> bool {
+        let before = self.saved_queries.len();
+        self.saved_queries.retain(|q| q.id != id);
+        let removed = self.saved_queries.len() != before;
+        if removed {
+            self.saved_queries_touched = true;
+        }
+        removed
+    }
+
+    /// Whether `item_id` belongs to a folder currently hidden via `excluded`.
+    pub fn item_is_excluded(&self, item_id: i64) -> bool {
+        let Some(&i) = self.id_index.get(&item_id) else { return false };
+        let path = &self.entries[i].path;
+        self.excluded.iter().any(|x| path.starts_with(x))
+    }
+
+    pub fn civitai_for_hash(&self, hash: &str) -> Option<&crate::models::civitai::CivitaiInfo> {
+        let norm = hash.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        self.civitai_cache
+            .get(&norm)
+            .or_else(|| (norm.len() >= 10).then(|| self.civitai_cache.get(&norm[..10])).flatten())
+    }
+
+    pub fn civitai_for_model(&self, m: &crate::models::LocalModel) -> Option<&crate::models::civitai::CivitaiInfo> {
+        m.sha256
+            .as_deref()
+            .and_then(|h| self.civitai_for_hash(h))
+            .or_else(|| m.autov2.as_deref().and_then(|h| self.civitai_for_hash(h)))
+            .or_else(|| m.legacy_hash.as_deref().and_then(|h| self.civitai_for_hash(h)))
+    }
+
     /// Whether entry `i` belongs in the lists other than the hidden one, being
-    /// not hidden, or hidden only since the grid last changed list.
+    /// not hidden (or hidden only since the grid last changed list) and not
+    /// excluded by `hide_nsfw`.
     fn listed(&self, i: usize) -> bool {
+        self.listed_with(i, false)
+    }
+
+    fn listed_with(&self, i: usize, allow_nsfw: bool) -> bool {
         let id = self.entries[i].id;
-        !self.hidden.contains(&id) || self.lingering.contains(&id)
+        (!self.hidden.contains(&id) || self.lingering.contains(&id))
+            && (allow_nsfw || !(self.hide_nsfw && self.is_nsfw_id(id)))
     }
 
     /// Hides entry `i` from the library, or shows it again. It stays where
@@ -886,7 +1331,9 @@ impl Library {
             self.hidden.remove(&id);
         }
         self.lingering.insert(id);
-        self.count(i, !on);
+        if !(self.hide_nsfw && self.is_nsfw(i)) {
+            self.count(i, !on);
+        }
         Some((id, on))
     }
 
@@ -1057,7 +1504,7 @@ impl Library {
             .iter()
             .filter(|&(&id, w)| w.finished && kept(id))
             .filter_map(|(id, _)| self.id_index.get(id).copied())
-            .filter(|&i| !self.is_hidden(i))
+            .filter(|&i| !self.counted_out(i))
     }
 
     /// Favorites that are in the library now, in the order they were added.
@@ -1110,6 +1557,7 @@ impl Library {
     }
 
     /// Files rated `RATED_MIN` or more that are in the library now.
+    #[cfg(test)]
     pub fn rated_entries(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.rated_iter().collect();
         v.sort_unstable();
@@ -1143,7 +1591,7 @@ impl Library {
     /// Pictures that can hold a prompt and have not been looked in yet.
     pub fn without_prompt(&self) -> Vec<Entry> {
         let new = |e: &&Entry| {
-            e.kind == Kind::Image && !self.prompts.contains_key(&e.id) && crate::ai_meta::may_have(&e.path)
+            e.kind == Kind::Image && !self.prompts.contains_key(&e.id) && crate::ai_meta::may_have_image(&e.path)
         };
         self.entries.iter().filter(new).cloned().collect()
     }
@@ -1370,6 +1818,7 @@ impl Library {
 
     /// Videos and books stopped part way, the most recently watched or
     /// read first.
+    #[cfg(test)]
     pub fn continue_entries(&self) -> Vec<usize> {
         let mut v: Vec<(i64, usize)> = self.continue_iter().collect();
         v.sort_unstable_by(|a, b| b.cmp(a));
@@ -1404,6 +1853,7 @@ impl Library {
     ///
     /// A folder shows its subfolders' files too unless `subfolders` excludes
     /// them.
+    #[cfg(test)]
     pub fn shown_matching(
         &self,
         scope: &Scope,
@@ -1413,29 +1863,97 @@ impl Library {
         dir: Option<Dir>,
         query: &crate::query::Query,
     ) -> Vec<usize> {
+        self.shown_matching_with_tags(scope, subfolders, kind, sort, dir, query, &[], crate::tags::TagMode::And)
+    }
+
+    /// Which files the grid shows for `scope`, `kind`, `query`, and selected
+    /// custom tags under `tag_mode`, in `sort` order.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, reason = "extends shown_matching with tag filter parameters")]
+    pub fn shown_matching_with_tags(
+        &self,
+        scope: &Scope,
+        subfolders: Subfolders,
+        kind: KindFilter,
+        sort: SortBy,
+        dir: Option<Dir>,
+        query: &crate::query::Query,
+        tag_ids: &[i64],
+        tag_mode: crate::tags::TagMode,
+    ) -> Vec<usize> {
+        self.shown_matching_filtered(
+            scope,
+            subfolders,
+            kind,
+            sort,
+            dir,
+            ViewFilter { query, filter: None, tag_ids, tag_mode, node_matches: None },
+        )
+    }
+
+    /// Hybrid view filter combining text query, structured dialog filter,
+    /// sidebar tag filter, and pre-computed SQLite ComfyUI node hit set.
+    #[allow(clippy::too_many_arguments, reason = "mirrors shown_matching with ViewFilter")]
+    pub fn shown_matching_filtered(
+        &self,
+        scope: &Scope,
+        subfolders: Subfolders,
+        kind: KindFilter,
+        sort: SortBy,
+        dir: Option<Dir>,
+        vf: ViewFilter<'_>,
+    ) -> Vec<usize> {
         let e = &self.entries;
+        let allow_nsfw = vf.query.allows_nsfw() || vf.filter.is_some_and(crate::query::SearchFilter::allows_nsfw);
+        let listed = |i: usize| self.listed_with(i, allow_nsfw);
         let mut shown: Vec<usize> = match scope {
-            Scope::All => (0..e.len()).filter(|&i| kept(e[i].id) && self.listed(i)).collect(),
-            Scope::Favorites => self.favorite_entries(),
-            Scope::Unfinished => (0..e.len())
-                .filter(|&i| e[i].kind != Kind::Image && !self.is_finished(i) && kept(e[i].id) && self.listed(i))
+            Scope::All => (0..e.len()).filter(|&i| kept(e[i].id) && listed(i)).collect(),
+            Scope::Favorites => self
+                .favorites
+                .iter()
+                .filter(|&&id| kept(id))
+                .filter_map(|id| self.id_index.get(id).copied())
+                .filter(|&i| listed(i))
                 .collect(),
-            Scope::Rated => self.rated_entries(),
-            Scope::Continue => self.continue_entries(),
+            Scope::Unfinished => (0..e.len())
+                .filter(|&i| e[i].kind != Kind::Image && !self.is_finished(i) && kept(e[i].id) && listed(i))
+                .collect(),
+            Scope::Rated => {
+                let mut v: Vec<usize> = self
+                    .ratings
+                    .iter()
+                    .filter(|&(&id, &s)| s >= RATED_MIN && kept(id))
+                    .filter_map(|(id, _)| self.id_index.get(id).copied())
+                    .filter(|&i| listed(i))
+                    .collect();
+                v.sort_unstable();
+                v
+            }
+            Scope::Continue => {
+                let mut v: Vec<(i64, usize)> = self
+                    .watch
+                    .iter()
+                    .filter(|&(&id, w)| w.position > 0.0 && kept(id))
+                    .filter_map(|(id, w)| Some((w.at, *self.id_index.get(id)?)))
+                    .filter(|&(_, i)| listed(i))
+                    .collect();
+                v.sort_unstable_by(|a, b| b.cmp(a));
+                v.into_iter().map(|(_, i)| i).collect()
+            }
             Scope::Folder(p) if subfolders == Subfolders::Included => {
                 let mut v: Vec<usize> = self
                     .dirs
                     .iter()
                     .filter(|(d, _)| d.starts_with(p))
                     .flat_map(|(_, files)| files.iter().copied())
-                    .filter(|&i| self.listed(i))
+                    .filter(|&i| listed(i))
                     .collect();
                 // In the library's order: the map of folders gives another
                 // on each rescan, and the sorts below keep ties as they come.
                 v.sort_unstable();
                 v
             }
-            Scope::Folder(p) => self.own_files(p),
+            Scope::Folder(p) => self.dirs.get(p).map_or_default(|v| v.iter().copied().filter(|&i| listed(i)).collect()),
             // Shown again from here: it stays in the list until it changes.
             Scope::Hidden => {
                 let mut v: Vec<usize> = self
@@ -1456,8 +1974,102 @@ impl Library {
             KindFilter::Videos => e[i].kind == Kind::Video,
             KindFilter::Books => e[i].kind == Kind::Book,
         });
+        if let Some(node_hits) = vf.node_matches {
+            shown.retain(|&i| node_hits.contains(&e[i].id));
+        }
         // Before the sort, which then has only what matches to put in order.
-        self.search(&mut shown, query);
+        if !vf.tag_ids.is_empty() {
+            shown.retain(|&i| {
+                crate::tags::matches(self.item_tags.get(&e[i].id).map(Vec::as_slice), vf.tag_ids, vf.tag_mode)
+            });
+        }
+        if vf.query.has_text_terms() {
+            self.search(&mut shown, vf.query);
+        }
+        let extra_clauses = vf.filter.map_or_default(crate::query::SearchFilter::to_clauses);
+        if !vf.query.clauses().is_empty() || !extra_clauses.is_empty() {
+            let tag_names_by_id: HashMap<i64, &str> = self.tags.iter().map(|t| (t.id, t.name.as_str())).collect();
+            let resolve_models = !self.local_models.is_empty()
+                && vf.query.clauses().iter().chain(extra_clauses.iter()).any(|c| c.uses_model_clause());
+            let mut hash_to_names: HashMap<String, Vec<&str>> = HashMap::new();
+            let mut name_to_hashes: HashMap<String, Vec<&str>> = HashMap::new();
+            if resolve_models {
+                for m in &self.local_models {
+                    let stem_low = m.filename.to_ascii_lowercase();
+                    let full_low = m.path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+                    for h in [m.autov2.as_deref(), m.legacy_hash.as_deref(), m.sha256.as_deref()].into_iter().flatten()
+                    {
+                        let hl = h.to_ascii_lowercase();
+                        hash_to_names.entry(hl).or_default().push(m.filename.as_str());
+                        name_to_hashes.entry(stem_low.clone()).or_default().push(h);
+                        if let Some(ref fl) = full_low {
+                            name_to_hashes.entry(fl.clone()).or_default().push(h);
+                        }
+                    }
+                }
+            }
+            let mut tag_buf: Vec<&str> = Vec::new();
+            let mut alias_buf: Vec<&str> = Vec::new();
+            shown.retain(|&i| {
+                let entry = &e[i];
+                tag_buf.clear();
+                if let Some(ids) = self.item_tags.get(&entry.id) {
+                    tag_buf.extend(ids.iter().filter_map(|id| tag_names_by_id.get(id).copied()));
+                }
+                alias_buf.clear();
+                let meta = self.ai_meta.get(&entry.id);
+                if resolve_models && let Some(m) = meta {
+                    if let Some(mh) = m.model_hash.as_deref() {
+                        let mhl = mh.to_ascii_lowercase();
+                        if let Some(names) = hash_to_names.get(&mhl) {
+                            alias_buf.extend(names.iter().copied());
+                        } else if mhl.len() >= 10 {
+                            for lm in &self.local_models {
+                                if lm.sha256.as_deref().is_some_and(|s| s.starts_with(&mhl)) {
+                                    alias_buf.push(lm.filename.as_str());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mn) = m.model.as_deref() {
+                        let mnl = mn.trim().to_ascii_lowercase();
+                        if let Some(hs) = name_to_hashes.get(&mnl) {
+                            alias_buf.extend(hs.iter().copied());
+                        }
+                        if let Some(stem) =
+                            Path::new(mn.trim()).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())
+                            && stem != mnl
+                            && let Some(hs) = name_to_hashes.get(&stem)
+                        {
+                            alias_buf.extend(hs.iter().copied());
+                        }
+                    }
+                }
+                let full_path = entry.path.to_string_lossy();
+                let folder = entry.path.parent().map_or_default(|p| p.to_string_lossy());
+                let kind_num = match entry.kind {
+                    Kind::Image => 0,
+                    Kind::Video => 1,
+                    Kind::Book => 2,
+                };
+                let view = crate::query::ItemView {
+                    rel_key: self.keys.get(i).map_or("", |k| k.as_ref()),
+                    full_path: &full_path,
+                    folder: &folder,
+                    kind: kind_num,
+                    timestamp: entry.mtime as i64,
+                    shape: self.shapes.get(&entry.id).copied().filter(|&(w, h)| w > 0 && h > 0),
+                    rating: self.ratings.get(&entry.id).copied().unwrap_or(0),
+                    favorite: self.favorite_set.contains(&entry.id),
+                    nsfw: self.is_nsfw_id(entry.id),
+                    tags: &tag_buf,
+                    model_aliases: &alias_buf,
+                    prompt_fold: self.prompts.get(&entry.id).map_or("", |p| p.as_ref()),
+                    meta,
+                };
+                vf.query.clauses().iter().all(|c| c.matches(&view)) && extra_clauses.iter().all(|c| c.matches(&view))
+            });
+        }
         match sort {
             // Index order is natural path order; favorites stay in the
             // order they were added, and videos to continue most recent first.
@@ -1544,6 +2156,200 @@ pub(crate) mod tests {
             visit_entries(vec![entry(0, "/v/twice.jpg", Kind::Image, 1, 1), entry(0, "/v/new.jpg", Kind::Image, 1, 1)]);
         assert_eq!(first[0].id, again[0].id);
         assert!(again[1].id < 0 && again[1].id != again[0].id);
+    }
+
+    #[test]
+    fn hide_nsfw_filters_shown_and_updates_sidebar_counts() {
+        use crate::nsfw::NsfwState;
+        let sources = vec![Source { id: 1, path: PathBuf::from("/p") }];
+        let items = vec![
+            entry(1, "/p/a.png", Kind::Image, 1, 1),
+            entry(2, "/p/b.png", Kind::Image, 1, 1),
+            entry(3, "/p/c.png", Kind::Image, 1, 1),
+        ];
+        let mut lib = Library::default();
+        lib.replace(sources.clone(), Index::build(&sources, items.clone()), vec![], vec![]);
+        assert_eq!(lib.source_counts[0].all, 3);
+
+        // Mark item 1 manual NSFW and item 2 hidden; hide_nsfw off keeps item 1 counted.
+        lib.set_nsfw(0, Some(NsfwState::ManualNsfw));
+        lib.toggle_hidden(1);
+        assert_eq!(lib.source_counts[0].all, 2);
+        assert_eq!(lib.shown(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None), vec![0, 1, 2]);
+
+        // Turning hide_nsfw on removes item 1 from counts and shown.
+        assert!(lib.set_hide_nsfw(true));
+        assert_eq!(lib.source_counts[0].all, 1);
+        assert_eq!(lib.shown(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None), vec![1, 2]);
+
+        // Marking the already-hidden item 2 NSFW must NOT double-subtract counts.
+        lib.set_nsfw(1, Some(NsfwState::ManualNsfw));
+        assert_eq!(lib.source_counts[0].all, 1);
+        assert_eq!(lib.shown(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None), vec![2]);
+
+        // Rebuilding the index with both hidden and NSFW active still subtracts each once.
+        lib.set_index(Index::build(&sources, items.clone()));
+        assert_eq!(lib.source_counts[0].all, 1);
+
+        // Turning hide_nsfw off restores item 1 only (item 2 remains hidden).
+        assert!(lib.set_hide_nsfw(false));
+        assert_eq!(lib.source_counts[0].all, 2);
+
+        // apply() preserves touched NSFW marks over an older snapshot.
+        lib.set_nsfw(2, Some(NsfwState::ManualSfw));
+        let mut snap = Snapshot {
+            sources: sources.clone(),
+            index: Index::build(&sources, items),
+            favorites: vec![],
+            excluded: vec![],
+            hidden: HashSet::new(),
+            nsfw: HashMap::new(),
+            tags: vec![],
+            item_tags: HashMap::new(),
+            saved_queries: vec![],
+            model_folders: vec![],
+            local_models: vec![],
+            civitai_cache: HashMap::new(),
+            ai_meta: HashMap::new(),
+            watch: HashMap::new(),
+            heat: HashMap::new(),
+            loops: HashMap::new(),
+            ratings: HashMap::new(),
+            taken: HashMap::new(),
+            shapes: HashMap::new(),
+            layouts: HashMap::new(),
+            recent: vec![],
+            shifts: HashMap::new(),
+            bookmarks: HashMap::new(),
+        };
+        snap.nsfw.insert(3, NsfwState::AutoNsfw);
+        lib.read_started();
+        lib.apply(snap);
+        assert_eq!(lib.nsfw_state(2), Some(NsfwState::ManualSfw));
+        assert!(!lib.apply_auto_nsfw(3, true), "auto NSFW must not override ManualSfw");
+        assert_eq!(lib.nsfw_state(2), Some(NsfwState::ManualSfw));
+    }
+
+    #[test]
+    fn tags_filter_and_or_counts_and_remap() {
+        use crate::tags::TagMode;
+        let sources = vec![Source { id: 1, path: PathBuf::from("/t") }];
+        let items = vec![
+            entry(1, "/t/a.png", Kind::Image, 1, 1),
+            entry(2, "/t/b.png", Kind::Image, 1, 1),
+            entry(3, "/t/c.mp4", Kind::Video, 1, 1),
+        ];
+        let mut lib = Library::default();
+        lib.replace(sources.clone(), Index::build(&sources, items), vec![], vec![]);
+
+        let (fox, created) = lib.create_local_tag("Fox".into());
+        assert!(created && fox.id < 0);
+        let (fox_dup, created) = lib.create_local_tag("fox".into());
+        assert!(!created && fox_dup.id == fox.id);
+        let (snow, _) = lib.create_local_tag("Snow".into());
+
+        lib.add_tag_to(0, fox.id);
+        lib.add_tag_to(1, fox.id);
+        lib.add_tag_to(1, snow.id);
+        lib.add_tag_to(2, snow.id);
+
+        lib.remap_tag_id(fox.id, 10);
+        lib.remap_tag_id(snow.id, 20);
+        assert_eq!(lib.tag_by_id(10).unwrap().name, "Fox");
+        assert_eq!(lib.tag_by_id(20).unwrap().name, "Snow");
+        assert!(lib.item_has_tag(0, 10) && lib.item_has_tag(1, 10) && lib.item_has_tag(1, 20));
+
+        let counts_all = lib.tag_counts(KindFilter::All);
+        assert_eq!((counts_all[&10], counts_all[&20]), (2, 2));
+        let counts_photos = lib.tag_counts(KindFilter::Photos);
+        assert_eq!((counts_photos[&10], counts_photos[&20]), (2, 1));
+
+        let q = crate::query::Query::default();
+        assert_eq!(
+            lib.shown_matching_with_tags(
+                &Scope::All,
+                Subfolders::Included,
+                KindFilter::All,
+                SortBy::Name,
+                None,
+                &q,
+                &[10, 20],
+                TagMode::And
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            lib.shown_matching_with_tags(
+                &Scope::All,
+                Subfolders::Included,
+                KindFilter::All,
+                SortBy::Name,
+                None,
+                &q,
+                &[10, 20],
+                TagMode::Or
+            ),
+            vec![0, 1, 2]
+        );
+
+        assert!(!lib.rename_tag_local(10, "snow".into()));
+        assert!(lib.rename_tag_local(10, "Vixen".into()));
+        assert_eq!(lib.tag_by_id(10).unwrap().name, "Vixen");
+
+        assert!(lib.delete_tag_local(20));
+        assert!(lib.tag_by_id(20).is_none());
+        assert!(!lib.item_has_tag(1, 20));
+        assert!(lib.item_has_tag(1, 10));
+    }
+
+    #[test]
+    fn structured_query_filters_and_overrides_hide_nsfw() {
+        let sources = vec![Source { id: 1, path: PathBuf::from("/q") }];
+        let items = vec![entry(1, "/q/a.png", Kind::Image, 1, 100), entry(2, "/q/b.png", Kind::Image, 1, 200)];
+        let mut lib = Library::default();
+        lib.replace(sources.clone(), Index::build(&sources, items), vec![], vec![]);
+        lib.ai_meta.insert(
+            1,
+            crate::query::ItemMeta {
+                tool: "A1111".into(),
+                prompt_fold: "redfox".into(),
+                negative_fold: "watermark".into(),
+                steps: Some(20),
+                sampler: Some("Euler".into()),
+                ..Default::default()
+            },
+        );
+        lib.ai_meta.insert(
+            2,
+            crate::query::ItemMeta {
+                tool: "ComfyUI".into(),
+                prompt_fold: "bluebird".into(),
+                steps: Some(35),
+                sampler: Some("DPM++ 2M".into()),
+                ..Default::default()
+            },
+        );
+        lib.set_nsfw(1, Some(crate::nsfw::NsfwState::ManualNsfw));
+        lib.set_hide_nsfw(true);
+
+        // Default hides NSFW item 2.
+        let q = crate::query::Query::default();
+        assert_eq!(
+            lib.shown_matching(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None, &q),
+            vec![0]
+        );
+        // Explicit nsfw:true overrides hide_nsfw.
+        let q = crate::query::Query::new("nsfw:true steps:>=30");
+        assert_eq!(
+            lib.shown_matching(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None, &q),
+            vec![1]
+        );
+        // Field exclusion removes item 1.
+        let q = crate::query::Query::new("-neg:watermark nsfw:any");
+        assert_eq!(
+            lib.shown_matching(&Scope::All, Subfolders::Included, KindFilter::All, SortBy::Name, None, &q),
+            vec![1]
+        );
     }
 
     /// A tile's shape in the justified grid is what the file says, turned as
@@ -1734,6 +2540,14 @@ pub(crate) mod tests {
             favorites: vec![],
             excluded: vec![],
             hidden: HashSet::new(),
+            nsfw: HashMap::new(),
+            tags: vec![],
+            item_tags: HashMap::new(),
+            saved_queries: vec![],
+            model_folders: vec![],
+            local_models: vec![],
+            civitai_cache: HashMap::new(),
+            ai_meta: HashMap::new(),
             watch: HashMap::new(),
             heat: HashMap::new(),
             loops: HashMap::new(),
@@ -1922,6 +2736,14 @@ pub(crate) mod tests {
             favorites: vec![],
             excluded: vec![],
             hidden: HashSet::new(),
+            nsfw: HashMap::new(),
+            tags: vec![],
+            item_tags: HashMap::new(),
+            saved_queries: vec![],
+            model_folders: vec![],
+            local_models: vec![],
+            civitai_cache: HashMap::new(),
+            ai_meta: HashMap::new(),
             watch: HashMap::new(),
             heat: HashMap::new(),
             loops: HashMap::new(),
@@ -2664,5 +3486,57 @@ pub(crate) mod tests {
         assert_eq!(lib.path(lib.find(Path::new("/p/trip/c.mp4")).unwrap()), Some(Path::new("/p/trip/c.mp4")));
         assert_eq!(lib.find(Path::new("/p/zzz.jpg")), None);
         assert_eq!(lib.path(99), None);
+    }
+
+    #[test]
+    fn model_query_resolves_hashes_and_names_via_local_models() {
+        let sources = vec![Source { id: 1, path: PathBuf::from("/p") }];
+        let items = vec![
+            entry(1, "/p/by_hash.png", Kind::Image, 1, 1),
+            entry(2, "/p/by_name.png", Kind::Image, 1, 1),
+            entry(3, "/p/other.png", Kind::Image, 1, 1),
+        ];
+        let mut lib = Library::default();
+        lib.replace(sources.clone(), Index::build(&sources, items), vec![], vec![]);
+        lib.ai_meta.insert(1, crate::query::ItemMeta { model_hash: Some("a1b2c3d4e5".into()), ..Default::default() });
+        lib.ai_meta.insert(
+            2,
+            crate::query::ItemMeta { model: Some("cyberrealistic.safetensors".into()), ..Default::default() },
+        );
+        lib.local_models.push(crate::models::LocalModel {
+            id: 1,
+            folder_id: 1,
+            path: PathBuf::from("/models/cyberrealistic.safetensors"),
+            filename: "cyberrealistic".into(),
+            category: Some("checkpoints".into()),
+            file_size: 100,
+            mtime: 1,
+            sha256: Some("a1b2c3d4e5f67890".repeat(4)),
+            autov2: Some("a1b2c3d4e5".into()),
+            legacy_hash: None,
+            preview_path: None,
+            base_model: None,
+            tags: Vec::new(),
+        });
+
+        let by_name = lib.shown_matching(
+            &Scope::All,
+            Subfolders::Included,
+            KindFilter::All,
+            SortBy::Name,
+            None,
+            &crate::query::Query::new("model:cyberrealistic"),
+        );
+        assert_eq!(ids(&lib, &by_name), vec![1, 2]);
+
+        let by_hash = lib.shown_matching(
+            &Scope::All,
+            Subfolders::Included,
+            KindFilter::All,
+            SortBy::Name,
+            None,
+            &crate::query::Query::new("model_hash:a1b2c3d4e5"),
+        );
+        assert_eq!(ids(&lib, &by_hash), vec![1, 2]);
     }
 }

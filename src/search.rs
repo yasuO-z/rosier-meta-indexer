@@ -125,6 +125,21 @@ impl SearchInput {
         self.changed(cx);
     }
 
+    /// Sets the box's text without emitting `SearchEvent::Changed`.
+    pub fn set_initial(&mut self, text: &str) {
+        self.content = text.to_owned().into();
+        self.searched = text.to_owned();
+        self.selected = text.len()..text.len();
+        self.reversed = false;
+        self.marked = None;
+    }
+
+    /// Clears the box without emitting `SearchEvent::Changed` and schedules a redraw.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.set_initial("");
+        cx.notify();
+    }
+
     /// Puts `text` in the box, as if typed (the UI tests).
     #[cfg(test)]
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {

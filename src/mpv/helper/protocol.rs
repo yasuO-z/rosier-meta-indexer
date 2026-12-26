@@ -13,12 +13,13 @@ use anyhow::{Result, bail, ensure};
 use crate::decoder::DecoderPanic;
 use crate::pixels::Bgra;
 
-const MAX_TEXT: u64 = 1024 * 1024;
+const MAX_TEXT: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Request {
     Grab { path: PathBuf, start: String, max_long: u32, viewer: bool },
     Probe(PathBuf),
+    ProbeMeta(PathBuf),
     // These exercise transport failure without needing libmpv. The normal
     // executable serves unit tests too; only tests send these private kinds.
     Sleep(u32),
@@ -28,6 +29,7 @@ pub(super) enum Request {
 pub(super) enum Reply {
     Image(Bgra, (u32, u32)),
     Duration(f64),
+    Meta(Vec<(String, String)>),
     Error { message: String, panic: bool },
 }
 
@@ -137,6 +139,10 @@ pub(super) fn write_request(w: &mut impl Write, request: &Request) -> Result<()>
             data.push(1);
             field(&mut data, &path_bytes(path))?;
         }
+        Request::ProbeMeta(path) => {
+            data.push(4);
+            field(&mut data, &path_bytes(path))?;
+        }
         Request::Sleep(ms) => {
             data.push(2);
             data.extend_from_slice(&ms.to_le_bytes());
@@ -169,6 +175,7 @@ pub(super) fn read_request(r: &mut impl Read) -> Result<Option<Request>> {
         1 => Request::Probe(path_from(read_field(&mut r)?)?),
         2 => Request::Sleep(u32_from(&mut r)?),
         3 => Request::Exit,
+        4 => Request::ProbeMeta(path_from(read_field(&mut r)?)?),
         _ => bail!("unknown decoder request"),
     };
     ensure!(r.is_empty(), "trailing decoder request bytes");
@@ -178,6 +185,7 @@ pub(super) fn read_request(r: &mut impl Read) -> Result<Option<Request>> {
 pub(super) fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<()> {
     // Buffer only the small header. Pixels go straight into the pipe.
     let mut header = Vec::with_capacity(25);
+    let mut meta_buf = Vec::new();
     let payload: &[u8] = match reply {
         Reply::Image(image, (full_w, full_h)) => {
             header.push(0);
@@ -190,6 +198,16 @@ pub(super) fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<()> {
             header.push(1);
             header.extend_from_slice(&seconds.to_le_bytes());
             &[]
+        }
+        Reply::Meta(tags) => {
+            header.push(4);
+            meta_buf.extend_from_slice(&u32::try_from(tags.len())?.to_le_bytes());
+            for (k, v) in tags {
+                field(&mut meta_buf, k.as_bytes())?;
+                field(&mut meta_buf, v.as_bytes())?;
+            }
+            ensure!((meta_buf.len() as u64) < MAX_TEXT, "decoder metadata too large");
+            &meta_buf
         }
         Reply::Error { message, panic } => {
             header.push(if *panic { 3 } else { 2 });
@@ -224,6 +242,20 @@ pub(super) fn read_reply(r: &mut impl Read) -> Result<Reply> {
             ensure!(n <= MAX_TEXT, "decoder error too large");
             Ok(Reply::Error { message: String::from_utf8(bytes(r, n - 1)?)?, panic: tag == 3 })
         }
+        4 => {
+            ensure!((5..=MAX_TEXT).contains(&n), "invalid decoder metadata reply");
+            let data = bytes(r, n - 1)?;
+            let mut r = data.as_slice();
+            let count = u32_from(&mut r)?;
+            let mut tags = Vec::new();
+            for _ in 0..count {
+                let k = String::from_utf8(read_field(&mut r)?)?;
+                let v = String::from_utf8(read_field(&mut r)?)?;
+                tags.push((k, v));
+            }
+            ensure!(r.is_empty(), "trailing decoder metadata bytes");
+            Ok(Reply::Meta(tags))
+        }
         _ => bail!("unknown decoder reply"),
     }
 }
@@ -248,7 +280,8 @@ mod tests {
         let requests = [
             Request::Grab { path: path.clone(), start: "10%".into(), max_long: 1920, viewer: true },
             Request::Grab { path: path.clone(), start: "00:01:02.5".into(), max_long: 64, viewer: false },
-            Request::Probe(path),
+            Request::Probe(path.clone()),
+            Request::ProbeMeta(path),
             Request::Sleep(10),
             Request::Exit,
         ];
@@ -309,5 +342,20 @@ mod tests {
         }
         wire[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_reply(&mut wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn metadata_reply_round_trips() {
+        let tags = vec![
+            ("prompt".into(), r#"{"1":{"class_type":"KSampler"}}"#.into()),
+            ("comment".into(), "a fox\nSteps: 20".into()),
+        ];
+        let mut wire = Vec::new();
+        write_reply(&mut wire, &Reply::Meta(tags.clone())).unwrap();
+        let Reply::Meta(got) = read_reply(&mut wire.as_slice()).unwrap() else { panic!("meta reply") };
+        assert_eq!(got, tags);
+        for end in 0..wire.len() {
+            assert!(read_reply(&mut &wire[..end]).is_err(), "meta reply cut at {end}");
+        }
     }
 }

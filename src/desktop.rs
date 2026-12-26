@@ -22,11 +22,6 @@ pub fn supported() -> bool {
     cfg!(any(target_os = "linux", target_os = "freebsd", windows)) && !packaged()
 }
 
-/// Whether rosier came from the Microsoft Store.
-pub fn from_store() -> bool {
-    cfg!(windows) && packaged()
-}
-
 // The MSIX manifest owns the Start entry and Open with associations.
 #[cfg(windows)]
 fn packaged() -> bool {
@@ -46,7 +41,7 @@ fn packaged() -> bool {
 fn packaged() -> bool {
     cfg!(target_os = "linux")
         && std::env::current_exe().is_ok_and(|e| e.starts_with("/usr/"))
-        && std::path::Path::new("/usr/share/applications/rosier.desktop").exists()
+        && std::path::Path::new("/usr/share/applications/rosier-meta-indexer.desktop").exists()
 }
 
 /// The program the menu entry starts. Run from an AppImage it is the AppImage
@@ -103,12 +98,12 @@ mod imp {
     use crate::dirs::data_home as data_dir;
 
     fn entry_path() -> Option<PathBuf> {
-        data_dir().map(|d| d.join("applications/rosier.desktop"))
+        data_dir().map(|d| d.join("applications/rosier-meta-indexer.desktop"))
     }
 
     fn entry(exe: &Path) -> String {
         use crate::i18n::{LANGS, t_in};
-        let mut e = String::from("[Desktop Entry]\nType=Application\nName=Rosier\n");
+        let mut e = String::from("[Desktop Entry]\nType=Application\nName=Rosier Meta Indexer\n");
         // Untranslated keys first, then one line per language (ja, zh_CN, …).
         e += &format!("GenericName={}\n", t_in(0, "app.generic"));
         e += &format!("Comment={}\n", t_in(0, "app.description"));
@@ -118,9 +113,9 @@ mod imp {
             e += &format!("Comment[{loc}]={}\n", t_in(i, "app.description"));
         }
         e += &format!(
-            "Exec=\"{}\" %F\nIcon=rosier\nTerminal=false\nCategories=Graphics;Viewer;Photography;\n\
+            "Exec=\"{}\" %F\nIcon=rosier-meta-indexer\nTerminal=false\nCategories=Graphics;Viewer;Photography;\n\
              MimeType=image/jpeg;image/png;image/apng;image/webp;image/gif;video/mp4;video/x-matroska;video/webm;\n\
-             StartupWMClass=rosier\n",
+             StartupWMClass=rosier-meta-indexer\n",
             exe.display()
         );
         e
@@ -153,7 +148,7 @@ mod imp {
     /// Rewrites the entry under `data` if it needs it (see `rewrite_target`).
     /// True when it did.
     fn refresh_entry(data: &Path, current: &Path) -> bool {
-        rewrite_target(&data.join("applications/rosier.desktop"), current)
+        rewrite_target(&data.join("applications/rosier-meta-indexer.desktop"), current)
             .is_some_and(|exe| write_entry(data, &exe).is_ok())
     }
 
@@ -175,13 +170,11 @@ mod imp {
         let app_dir = data.join("applications");
         std::fs::create_dir_all(&app_dir)?;
         let mut written = Vec::new();
-        // Drop the SVG an older rosier wrote; the PNGs below replace it.
-        let _ = std::fs::remove_file(hicolor.join("scalable/apps/rosier.svg"));
         let master = image::load_from_memory(include_bytes!("../assets/rosier-1024.png"))?;
         for side in PNG_SIZES {
             let dir = hicolor.join(format!("{side}x{side}/apps"));
             std::fs::create_dir_all(&dir)?;
-            let png = dir.join("rosier.png");
+            let png = dir.join("rosier-meta-indexer.png");
             master.resize_exact(side, side, image::imageops::FilterType::Lanczos3).save(&png)?;
             written.push(png);
         }
@@ -193,7 +186,7 @@ mod imp {
     fn write_entry(data: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
         let app_dir = data.join("applications");
         std::fs::create_dir_all(&app_dir)?;
-        let desktop = app_dir.join("rosier.desktop");
+        let desktop = app_dir.join("rosier-meta-indexer.desktop");
         std::fs::write(&desktop, entry(exe))?;
         Ok(desktop)
     }
@@ -228,12 +221,12 @@ mod imp {
 
         #[test]
         fn entry_quotes_the_exe_and_names_the_app() {
-            let e = entry(Path::new("/opt/my apps/rosier"));
-            assert!(e.contains("Exec=\"/opt/my apps/rosier\" %F"));
-            assert!(e.contains("Name=Rosier\n"));
-            assert!(e.contains("StartupWMClass=rosier\n"));
+            let e = entry(Path::new("/opt/my apps/rosier-meta-indexer"));
+            assert!(e.contains("Exec=\"/opt/my apps/rosier-meta-indexer\" %F"));
+            assert!(e.contains("Name=Rosier Meta Indexer\n"));
+            assert!(e.contains("StartupWMClass=rosier-meta-indexer\n"));
             assert!(e.contains("Comment[ja]="), "the description is translated");
-            assert_eq!(exec_path(&e), Some(PathBuf::from("/opt/my apps/rosier")));
+            assert_eq!(exec_path(&e), Some(PathBuf::from("/opt/my apps/rosier-meta-indexer")));
             assert_eq!(exec_path("Name=x\n"), None);
         }
 
@@ -242,7 +235,7 @@ mod imp {
         /// folder") wherever mimeapps.list names no default.
         #[test]
         fn entry_does_not_claim_folders() {
-            let e = entry(Path::new("/usr/bin/rosier"));
+            let e = entry(Path::new("/usr/bin/rosier-meta-indexer"));
             let mime = e.lines().find_map(|l| l.strip_prefix("MimeType=")).unwrap();
             assert!(!mime.split(';').any(|m| m == "inode/directory"), "{mime}");
             assert!(mime.contains("image/jpeg;") && mime.contains("video/mp4;"), "{mime}");
@@ -251,19 +244,19 @@ mod imp {
         #[test]
         fn writes_icons_and_an_entry_that_goes_stale_when_the_program_moves() {
             let data = crate::test_dir::TempDir::new("desktop");
-            let exe = data.join("bin/rosier");
+            let exe = data.join("bin/rosier-meta-indexer");
             std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
             std::fs::write(&exe, b"").unwrap();
             let written = write_files(&data, &exe).unwrap();
             assert_eq!(written.len(), PNG_SIZES.len() + 1);
-            let icon = image::open(data.join("icons/hicolor/48x48/apps/rosier.png")).unwrap();
+            let icon = image::open(data.join("icons/hicolor/48x48/apps/rosier-meta-indexer.png")).unwrap();
             assert_eq!((icon.width(), icon.height()), (48, 48));
-            let desktop = data.join("applications/rosier.desktop");
+            let desktop = data.join("applications/rosier-meta-indexer.desktop");
             // Up to date: nothing to rewrite.
             assert_eq!(rewrite_target(&desktop, &exe), None);
             // The program is gone: the entry is rewritten for the one running.
             std::fs::remove_file(&exe).unwrap();
-            let current = data.join("bin/rosier-new");
+            let current = data.join("bin/rosier-meta-indexer-new");
             assert_eq!(rewrite_target(&desktop, &current), Some(current));
             assert_eq!(rewrite_target(&data.join("missing.desktop"), &exe), None);
         }
@@ -274,13 +267,13 @@ mod imp {
         #[test]
         fn an_entry_written_by_an_older_rosier_is_rewritten() {
             let data = crate::test_dir::TempDir::new("desktop-old");
-            let (exe, running) = (data.join("bin/rosier"), data.join("dev/rosier"));
+            let (exe, running) = (data.join("bin/rosier-meta-indexer"), data.join("dev/rosier-meta-indexer"));
             for p in [&exe, &running] {
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();
                 std::fs::write(p, b"").unwrap();
             }
             write_files(&data, &exe).unwrap();
-            let desktop = data.join("applications/rosier.desktop");
+            let desktop = data.join("applications/rosier-meta-indexer.desktop");
             assert_eq!(rewrite_target(&desktop, &running), None, "up to date: left alone");
             let old = entry(&exe).replace("MimeType=", "MimeType=inode/directory;");
             std::fs::write(&desktop, &old).unwrap();
@@ -300,41 +293,34 @@ mod imp {
 
 /// The ProgID the "Open with" entries name.
 #[cfg(any(windows, test))]
-const PROG_ID: &str = "Rosier.Media";
+const PROG_ID: &str = "RosierMetaIndexer.Media";
 
-/// Where the command that opens a file with rosier is kept, under HKCU.
+/// Where the command that opens a file with rosier-meta-indexer is kept, under HKCU.
 #[cfg(any(windows, test))]
-const OPEN_COMMAND_KEY: &str = r"Software\Classes\Rosier.Media\shell\open\command";
+const OPEN_COMMAND_KEY: &str = r"Software\Classes\RosierMetaIndexer.Media\shell\open\command";
 
-/// The registry values, under HKCU, that put rosier in Explorer's "Open with"
-/// for the files it shows, as (key, value name, data). An empty name is the
-/// key's default value.
-///
-/// - A ProgID, Rosier.Media, whose open command passes the file to `exe`.
-/// - Each extension's OpenWithProgids naming it, for the "Open with" menu.
-/// - Applications\rosier.exe with its SupportedTypes, which names the app
-///   in the "Open with" list and the "How do you want to open" dialog.
-/// - Capabilities registered under RegisteredApplications, which lists
-///   Rosier in Settings > Default apps.
+/// The registry values, under HKCU, that put rosier-meta-indexer in Explorer's
+/// "Open with" for the files it shows, as (key, value name, data). An empty
+/// name is the key's default value.
 #[cfg(any(windows, test))]
 fn open_with_values(exe: &std::path::Path, description: &str) -> Vec<(String, String, String)> {
     let exe_text = exe.display().to_string();
     let command = format!("\"{exe_text}\" \"%1\"");
     // The exe's file name, split by hand so the tests on Linux read a
     // Windows path the same way.
-    let app = exe_text.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or("rosier.exe");
+    let app = exe_text.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or("rosier-meta-indexer.exe");
     let classes = r"Software\Classes";
-    let capabilities = r"Software\Rosier\Capabilities";
+    let capabilities = r"Software\RosierMetaIndexer\Capabilities";
     let v = |k: String, n: &str, d: String| (k, n.to_string(), d);
     let mut values = vec![
-        v(format!(r"{classes}\{PROG_ID}"), "", "Rosier".into()),
+        v(format!(r"{classes}\{PROG_ID}"), "", "Rosier Meta Indexer".into()),
         v(format!(r"{classes}\{PROG_ID}\DefaultIcon"), "", format!("\"{exe_text}\",0")),
         v(OPEN_COMMAND_KEY.into(), "", command.clone()),
-        v(format!(r"{classes}\Applications\{app}"), "FriendlyAppName", "Rosier".into()),
+        v(format!(r"{classes}\Applications\{app}"), "FriendlyAppName", "Rosier Meta Indexer".into()),
         v(format!(r"{classes}\Applications\{app}\shell\open\command"), "", command),
-        v(capabilities.into(), "ApplicationName", "Rosier".into()),
+        v(capabilities.into(), "ApplicationName", "Rosier Meta Indexer".into()),
         v(capabilities.into(), "ApplicationDescription", description.into()),
-        v(r"Software\RegisteredApplications".into(), "Rosier", capabilities.into()),
+        v(r"Software\RegisteredApplications".into(), "Rosier Meta Indexer", capabilities.into()),
     ];
     for ext in crate::media::open_with_extensions() {
         values.push(v(format!(r"{classes}\.{ext}\OpenWithProgids"), PROG_ID, String::new()));
@@ -353,7 +339,7 @@ fn open_with_missing(exe: &std::path::Path, has: impl Fn(&str, &str) -> bool) ->
 
 /// What a Windows install writes besides the shortcut.
 #[cfg(any(windows, test))]
-const OPEN_WITH_KEY: &str = r"HKEY_CURRENT_USER\Software\Classes\Rosier.Media";
+const OPEN_WITH_KEY: &str = r"HKEY_CURRENT_USER\Software\Classes\RosierMetaIndexer.Media";
 
 /// Makes the Start menu shortcut and registers "Open with", each whether or not
 /// the other worked. Fails when either failed, saying what was written.
@@ -394,7 +380,8 @@ mod imp {
     use std::path::PathBuf;
 
     fn shortcut_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Rosier.lnk"))
+        std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Rosier Meta Indexer.lnk"))
     }
 
     /// Single quotes for a PowerShell string literal.
@@ -600,7 +587,7 @@ mod imp {
     use std::path::PathBuf;
 
     pub fn install() -> anyhow::Result<Vec<PathBuf>> {
-        anyhow::bail!("on macOS, put Rosier.app in the Applications folder instead")
+        anyhow::bail!("on macOS, put Rosier Meta Indexer.app in the Applications folder instead")
     }
 
     pub fn installed() -> bool {
@@ -628,18 +615,21 @@ mod open_with_tests {
 
     #[test]
     fn open_with_names_the_exe_and_every_extension() {
-        let exe = Path::new(r"C:\Program Files\rosier\rosier.exe");
+        let exe = Path::new(r"C:\Program Files\rosier-meta-indexer\rosier-meta-indexer.exe");
         let values = open_with_values(exe, "Photos and videos");
         let get =
             |key: &str, name: &str| values.iter().find(|(k, n, _)| k == key && n == name).map(|(_, _, d)| d.as_str());
         let command = get(OPEN_COMMAND_KEY, "").unwrap();
-        assert_eq!(command, r#""C:\Program Files\rosier\rosier.exe" "%1""#);
+        assert_eq!(command, r#""C:\Program Files\rosier-meta-indexer\rosier-meta-indexer.exe" "%1""#);
         assert_eq!(command_exe(command).as_deref(), Some(exe));
-        assert_eq!(get(r"Software\Classes\Applications\rosier.exe\shell\open\command", ""), Some(command));
+        assert_eq!(get(r"Software\Classes\Applications\rosier-meta-indexer.exe\shell\open\command", ""), Some(command));
         assert_eq!(get(r"Software\Classes\.heic\OpenWithProgids", PROG_ID), Some(""));
-        assert_eq!(get(r"Software\Classes\Applications\rosier.exe\SupportedTypes", ".mp4"), Some(""));
-        assert_eq!(get(r"Software\Rosier\Capabilities\FileAssociations", ".jpg"), Some(PROG_ID));
-        assert_eq!(get(r"Software\RegisteredApplications", "Rosier"), Some(r"Software\Rosier\Capabilities"));
+        assert_eq!(get(r"Software\Classes\Applications\rosier-meta-indexer.exe\SupportedTypes", ".mp4"), Some(""));
+        assert_eq!(get(r"Software\RosierMetaIndexer\Capabilities\FileAssociations", ".jpg"), Some(PROG_ID));
+        assert_eq!(
+            get(r"Software\RegisteredApplications", "Rosier Meta Indexer"),
+            Some(r"Software\RosierMetaIndexer\Capabilities")
+        );
         assert_eq!(get(r"Software\Classes\.zip\OpenWithProgids", PROG_ID), None, "zip stays with archivers");
         // No extension's default is set: only OpenWithProgids under it.
         assert!(
@@ -682,7 +672,7 @@ mod open_with_tests {
         assert!(registered, "the registry is written all the same");
         let msg = format!("{:#}", res.unwrap_err());
         assert!(
-            msg.contains("shortcut was not made") && msg.contains("Rosier.Media") && msg.contains("blocked"),
+            msg.contains("shortcut was not made") && msg.contains("RosierMetaIndexer.Media") && msg.contains("blocked"),
             "{msg}"
         );
         // And the other way round.

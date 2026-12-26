@@ -295,7 +295,7 @@ impl Rosier {
         let pictures: Vec<_> = files.iter().filter_map(|&i| self.thumbs.get(i).cloned()).collect();
         let card = (card_h * scale).round() as u32;
         let of = (pictures.iter().map(|p| p.id).collect::<Vec<_>>(), card, on);
-        let blur = self.settings.blur_thumbs;
+        let blur = self.settings.blur_thumbs || (self.settings.blur_nsfw && files.iter().any(|&i| self.lib.is_nsfw(i)));
         if !waits && !pictures.is_empty() && fans.get(path).is_none_or(|f| f.of != of) {
             let cards: Vec<_> = pictures
                 .iter()

@@ -39,6 +39,7 @@ impl Rosier {
             tile_size: self.tile_size,
             justified: self.justified,
             sidebar: self.sidebar_visible,
+            inspector: self.inspector_visible,
             light: self.scheme_choice,
             sidebar_w: self.sidebar_w,
             fade: self.fade,
@@ -47,6 +48,7 @@ impl Rosier {
             crop_margins: self.crop_margins,
             split_wide: self.split_wide,
             settings: self.settings,
+            nsfw_tags: self.nsfw_tags.clone(),
             split: self.panes.len(),
             split_side: self.split_side,
             in_player: self.screen == Screen::Split,
@@ -130,6 +132,7 @@ impl Rosier {
         self.tile_size = s.tile_size.clamp(theme::TILE_MIN, theme::TILE_MAX);
         self.justified = s.justified;
         self.sidebar_visible = s.sidebar;
+        self.inspector_visible = s.inspector;
         self.scheme_choice = s.light;
         self.sidebar_w = s.sidebar_w.clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
         self.fade = s.fade;
@@ -138,6 +141,8 @@ impl Rosier {
         self.crop_margins = s.crop_margins;
         self.split_wide = s.split_wide;
         self.settings = s.settings;
+        self.nsfw_tags = s.nsfw_tags.clone();
+        self.lib.set_hide_nsfw(s.settings.hide_nsfw);
         self.split_side = s.split_side;
         self.panes = (0..s.split).map(Pane::at_place).collect();
         self.focused = s.focused.min(s.split - 1);

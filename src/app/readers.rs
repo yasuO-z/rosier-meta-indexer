@@ -302,7 +302,7 @@ impl Rosier {
         if self.prompts_to_forget && (!on || self.prompts_turn.load(Relaxed) > 0) {
             return self.forget_prompts(cx);
         }
-        if !on || self.query.is_empty() {
+        if !on || !self.query.needs_prompts() {
             return;
         }
         let load = !std::mem::replace(&mut self.prompts_loaded, true);
@@ -348,9 +348,10 @@ impl Rosier {
                 let keep: std::collections::HashSet<i64> = keep;
                 let (path, batch, turns) = (path.clone(), batch.to_vec(), turns.clone());
                 left -= batch.len();
+                let keep_bg = keep.clone();
                 let read = cx
                     .background_executor()
-                    .spawn(async move { prompts_of(&path, batch, &keep, || turns.load(Relaxed) == turn) })
+                    .spawn(async move { prompts_of(&path, batch, &keep_bg, || turns.load(Relaxed) == turn) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.prompts_turn.load(Relaxed) != turn {
@@ -358,7 +359,14 @@ impl Rosier {
                     }
                     for (e, text) in read {
                         if this.lib.unchanged_with_id(&e).is_some() {
-                            this.lib.prompts.insert(e.id, text.unwrap_or_default().into());
+                            let folded = text.unwrap_or_default();
+                            if this.settings.auto_tag_nsfw
+                                && !folded.is_empty()
+                                && crate::nsfw::Matcher::new(&this.nsfw_tags).matches_folded(&folded)
+                            {
+                                this.maybe_auto_flag_nsfw(e.id, keep.contains(&e.id), cx);
+                            }
+                            this.lib.prompts.insert(e.id, folded.into());
                         }
                     }
                     if shown.elapsed() >= EVERY {
@@ -423,6 +431,388 @@ impl Rosier {
             });
         })
         .detach();
+    }
+
+    /// Re-parses AI generation metadata for every supported item in the library,
+    /// preserving user marks (favorites, ratings, nsfw, tags, hidden items).
+    pub(crate) fn rebuild_all_metadata(&mut self, cx: &mut Context<Self>) {
+        if self.rebuilding_meta.is_some() {
+            return;
+        }
+        let turn = self.rebuild_turn.fetch_add(1, Relaxed) + 1;
+        let turns = self.rebuild_turn.clone();
+        let todo: Vec<Entry> = self
+            .lib
+            .entries
+            .iter()
+            .filter(|e| {
+                crate::library::kept(e.id) && !self.in_private_source(&e.path) && crate::ai_meta::may_have(&e.path)
+            })
+            .cloned()
+            .collect();
+        let total = todo.len();
+        self.rebuilding_meta = Some((0, total));
+        self.browse_info = None;
+        self.browse_info_reading = None;
+        for p in &mut self.panes {
+            p.info = None;
+        }
+        let path = self.db_path.clone();
+        let ffprobe_fallback = self.settings.ffprobe_fallback;
+        let store_workflow = self.settings.store_workflow;
+        let search_prompts = self.settings.search_prompts;
+        let auto_tag_nsfw = self.settings.auto_tag_nsfw;
+        let nsfw_matcher = crate::nsfw::Matcher::new(&self.nsfw_tags);
+        let debug = crate::debug_log::enabled();
+        if debug {
+            let (mut png, mut exif, mut video) = (0usize, 0usize, 0usize);
+            for e in &todo {
+                match crate::ai_meta::kind_of(&e.path) {
+                    crate::ai_meta::ReadKind::Png => png += 1,
+                    crate::ai_meta::ReadKind::Exif => exif += 1,
+                    crate::ai_meta::ReadKind::Video => video += 1,
+                    crate::ai_meta::ReadKind::Other => {}
+                }
+            }
+            crate::debug_log::log_fmt(
+                "rebuild",
+                format_args!(
+                    "start total={total} (png={png}, exif={exif}, video={video}) ffprobe_fallback={ffprobe_fallback} store_workflow={store_workflow} search_prompts={search_prompts} auto_tag_nsfw={auto_tag_nsfw}"
+                ),
+            );
+        }
+        cx.spawn(async move |this, cx| {
+            let rebuild_start = debug.then(std::time::Instant::now);
+            let db_path = path.clone();
+            let clear_us = cx
+                .background_executor()
+                .spawn(async move {
+                    let t0 = debug.then(std::time::Instant::now);
+                    let conn = db::open(&db_path)?;
+                    db::clear_all_ai_meta(&conn)?;
+                    Ok::<u64, anyhow::Error>(t0.map_or(0, |s| s.elapsed().as_micros().try_into().unwrap_or(u64::MAX)))
+                })
+                .await
+                .unwrap_or(0);
+            if debug {
+                crate::debug_log::log_fmt(
+                    "rebuild",
+                    format_args!("clear_all_ai_meta took {:.1}ms", clear_us as f64 / 1000.0),
+                );
+            }
+            let mut totals = RebuildProfile { clear_us, ..Default::default() };
+            let mut done = 0usize;
+            let mut cancelled = false;
+            for batch in todo.chunks(128).map(<[Entry]>::to_vec) {
+                if turns.load(Relaxed) != turn {
+                    cancelled = true;
+                    break;
+                }
+                let db_path = path.clone();
+                let batch_len = batch.len();
+                let batch_matcher = nsfw_matcher.clone();
+                let batch_wall_start = debug.then(std::time::Instant::now);
+                let (read, batch_stats) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut stats = BatchProfile::default();
+                        let read_one = |e: Entry| {
+                            if debug {
+                                let (g, t) = crate::ai_meta::read_with_options_timed(&e.path, ffprobe_fallback);
+                                (e, g, Some(t))
+                            } else {
+                                let g = crate::ai_meta::read_with_options(&e.path, ffprobe_fallback);
+                                (e, g, None)
+                            }
+                        };
+                        // Pictures are read side by side: most of the time goes to
+                        // the disk and the inflating of the text. Videos are
+                        // probed by one helper process, so they go one by one.
+                        let (videos, others): (Vec<Entry>, Vec<Entry>) = batch
+                            .into_iter()
+                            .partition(|e| crate::ai_meta::kind_of(&e.path) == crate::ai_meta::ReadKind::Video);
+                        let mut read: Vec<_> = match rebuild_pool() {
+                            Some(pool) => {
+                                use rayon::prelude::*;
+                                pool.install(|| others.into_par_iter().map(read_one).collect())
+                            }
+                            None => others.into_iter().map(read_one).collect(),
+                        };
+                        read.extend(videos.into_iter().map(read_one));
+                        let mut parsed: Vec<(Entry, Option<crate::ai_meta::Generation>)> = Vec::with_capacity(read.len());
+                        for (e, g, t) in read {
+                            if let Some(t) = t {
+                                stats.record_read(&e, g.as_ref(), t);
+                            }
+                            parsed.push((e, g));
+                        }
+                        let open_t0 = debug.then(std::time::Instant::now);
+                        if let Ok(conn) = db::open(&db_path) {
+                            if let Some(s) = open_t0 {
+                                stats.db_open_us += elapsed_us_u64(s);
+                            }
+                            if conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
+                                for (e, g) in &parsed {
+                                    let t0 = debug.then(std::time::Instant::now);
+                                    let _ = db::set_ai_meta_if_unchanged(&conn, e, g.as_ref(), store_workflow);
+                                    if let Some(s) = t0 {
+                                        stats.ai_meta_write_us += elapsed_us_u64(s);
+                                    }
+                                    if search_prompts && crate::ai_meta::may_have_image(&e.path) {
+                                        let t0 = debug.then(std::time::Instant::now);
+                                        let folded = g.as_ref().map_or_default(|m| crate::query::fold(&m.prompt));
+                                        let _ = db::set_prompt_if_unchanged(&conn, e, &folded);
+                                        if let Some(s) = t0 {
+                                            stats.prompt_write_us += elapsed_us_u64(s);
+                                        }
+                                    }
+                                    if auto_tag_nsfw && !batch_matcher.is_empty() {
+                                        let t0 = debug.then(std::time::Instant::now);
+                                        let matched = g
+                                            .as_ref()
+                                            .is_some_and(|m| batch_matcher.matches_prompt(&m.prompt));
+                                        let _ = db::set_auto_nsfw(&conn, e.id, matched);
+                                        if let Some(s) = t0 {
+                                            stats.nsfw_write_us += elapsed_us_u64(s);
+                                        }
+                                    }
+                                }
+                                let t0 = debug.then(std::time::Instant::now);
+                                let _ = conn.execute_batch("COMMIT");
+                                if let Some(s) = t0 {
+                                    stats.commit_us += elapsed_us_u64(s);
+                                }
+                            }
+                        } else if let Some(s) = open_t0 {
+                            stats.db_open_us += elapsed_us_u64(s);
+                        }
+                        (parsed, stats)
+                    })
+                    .await;
+                done += batch_len;
+                let ui_matcher = nsfw_matcher.clone();
+                let mut ui_us = 0u64;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let ui_t0 = debug.then(std::time::Instant::now);
+                        if this.rebuild_turn.load(Relaxed) != turn {
+                            return;
+                        }
+                        let mut changed_tiles = Vec::new();
+                        for (e, g) in read {
+                            if this.lib.unchanged_with_id(&e).is_none() {
+                                continue;
+                            }
+                            this.lib.ai_meta.insert(e.id, crate::ai_meta::to_item_meta(g.as_ref()));
+                            if auto_tag_nsfw && !ui_matcher.is_empty() {
+                                let matched = g
+                                    .as_ref()
+                                    .is_some_and(|m| ui_matcher.matches_prompt(&m.prompt));
+                                if this.lib.apply_auto_nsfw(e.id, matched)
+                                    && let Some(i) = this.lib.find_id(e.id)
+                                {
+                                    changed_tiles.push(i);
+                                }
+                            }
+                            if search_prompts && crate::ai_meta::may_have_image(&e.path) {
+                                let folded = g.map_or_default(|m| crate::query::fold(&m.prompt));
+                                this.lib.prompts.insert(e.id, folded.into_boxed_str());
+                            }
+                        }
+                        if !changed_tiles.is_empty() {
+                            this.invalidate_nsfw_tiles(&changed_tiles, cx);
+                            if this.settings.hide_nsfw {
+                                this.reshow();
+                            }
+                        }
+                        this.rebuilding_meta = Some((done, total));
+                        cx.notify();
+                        if let Some(s) = ui_t0 {
+                            ui_us = elapsed_us_u64(s);
+                        }
+                    })
+                    .is_ok();
+                if debug {
+                    let wall_us = batch_wall_start.map_or(0, elapsed_us_u64);
+                    let rate = if wall_us > 0 { batch_len as f64 / (wall_us as f64 / 1_000_000.0) } else { 0.0 };
+                    crate::debug_log::log_fmt(
+                        "rebuild",
+                        format_args!(
+                            "batch {done}/{total} wall={:.1}ms ({rate:.1} files/s) found={} empty={} comfy_nodes={} comfy_props={} | png_info={:.1}ms png_finish={:.1}ms exif={:.1}ms stealth={:.1}ms mpv={:.1}ms ffprobe={:.1}ms parse={:.1}ms | db_open={:.1}ms ai_write={:.1}ms prompt_write={:.1}ms nsfw_write={:.1}ms commit={:.1}ms ui={:.1}ms",
+                            wall_us as f64 / 1000.0,
+                            batch_stats.found,
+                            batch_stats.empty,
+                            batch_stats.comfy_nodes,
+                            batch_stats.comfy_props,
+                            batch_stats.png_info_us as f64 / 1000.0,
+                            batch_stats.png_finish_us as f64 / 1000.0,
+                            batch_stats.exif_us as f64 / 1000.0,
+                            batch_stats.stealth_us as f64 / 1000.0,
+                            batch_stats.video_mpv_us as f64 / 1000.0,
+                            batch_stats.video_ffprobe_us as f64 / 1000.0,
+                            batch_stats.parse_us as f64 / 1000.0,
+                            batch_stats.db_open_us as f64 / 1000.0,
+                            batch_stats.ai_meta_write_us as f64 / 1000.0,
+                            batch_stats.prompt_write_us as f64 / 1000.0,
+                            batch_stats.nsfw_write_us as f64 / 1000.0,
+                            batch_stats.commit_us as f64 / 1000.0,
+                            ui_us as f64 / 1000.0,
+                        ),
+                    );
+                    totals.merge(batch_stats, ui_us);
+                }
+                if !alive {
+                    return;
+                }
+            }
+            if debug {
+                let total_us = rebuild_start.map_or(0, elapsed_us_u64);
+                totals.log_summary(done, total, total_us, cancelled);
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.rebuild_turn.load(Relaxed) != turn {
+                    return;
+                }
+                this.rebuilding_meta = None;
+                this.flash_note(crate::i18n::tf("status.rebuild_done", &[("n", total.to_string())]), cx);
+                if this.filter.has_node_rules() {
+                    this.refresh_node_matches(cx);
+                } else if !this.query.is_empty() || !this.filter.is_empty() {
+                    this.reshow();
+                }
+                if this.inspector_visible {
+                    this.read_browse_info(cx);
+                }
+                if this.show_info {
+                    for ix in 0..this.panes.len() {
+                        this.read_info(ix, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Re-evaluates automatic NSFW keyword flags across all non-manual items
+    /// in the library. Manual NSFW (`1`) and manual SFW (`-1`) marks are never
+    /// overwritten.
+    pub(crate) fn reevaluate_nsfw(&mut self, cx: &mut Context<Self>) {
+        if self.reevaluating_nsfw.is_some() {
+            return;
+        }
+        let turn = self.reeval_nsfw_turn.fetch_add(1, Relaxed) + 1;
+        let turns = self.reeval_nsfw_turn.clone();
+        let todo: Vec<Entry> = self
+            .lib
+            .entries
+            .iter()
+            .filter(|e| {
+                crate::library::kept(e.id)
+                    && !self.in_private_source(&e.path)
+                    && !self.lib.nsfw.get(&e.id).is_some_and(|s| s.is_manual())
+            })
+            .cloned()
+            .collect();
+        let total = todo.len();
+        self.reevaluating_nsfw = Some((0, total));
+        let path = self.db_path.clone();
+        let matcher = crate::nsfw::Matcher::new(&self.nsfw_tags);
+        cx.spawn(async move |this, cx| {
+            let db_path = path.clone();
+            let stored = cx
+                .background_executor()
+                .spawn(async move {
+                    let conn = db::open(&db_path).ok()?;
+                    db::stored_prompts_for_nsfw(&conn).ok()
+                })
+                .await
+                .unwrap_or_default();
+            let stored = Arc::new(stored);
+            let mut done = 0usize;
+            let mut flagged = 0usize;
+            for batch in todo.chunks(128).map(<[Entry]>::to_vec) {
+                if turns.load(Relaxed) != turn {
+                    break;
+                }
+                let db_path = path.clone();
+                let batch_len = batch.len();
+                let matcher = matcher.clone();
+                let stored = stored.clone();
+                let results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let out: Vec<(Entry, bool)> = batch
+                            .into_iter()
+                            .map(|e| {
+                                let matched = if matcher.is_empty() {
+                                    false
+                                } else if let Some((raw, folded)) = stored.get(&e.id) {
+                                    raw.as_deref().is_some_and(|p| matcher.matches_prompt(p))
+                                        || folded.as_deref().is_some_and(|p| matcher.matches_folded(p))
+                                } else if crate::ai_meta::may_have_image(&e.path) {
+                                    crate::ai_meta::searched(&e.path).is_some_and(|p| matcher.matches_folded(&p))
+                                } else {
+                                    false
+                                };
+                                (e, matched)
+                            })
+                            .collect();
+                        if let Ok(conn) = db::open(&db_path)
+                            && conn.execute_batch("BEGIN IMMEDIATE").is_ok()
+                        {
+                            for (e, matched) in &out {
+                                let _ = db::set_auto_nsfw(&conn, e.id, *matched);
+                            }
+                            let _ = conn.execute_batch("COMMIT");
+                        }
+                        out
+                    })
+                    .await;
+                done += batch_len;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.reeval_nsfw_turn.load(Relaxed) != turn {
+                            return;
+                        }
+                        let mut changed_tiles = Vec::new();
+                        for (e, matched) in results {
+                            if matched {
+                                flagged += 1;
+                            }
+                            if this.lib.unchanged_with_id(&e).is_some()
+                                && this.lib.apply_auto_nsfw(e.id, matched)
+                                && let Some(i) = this.lib.find_id(e.id)
+                            {
+                                changed_tiles.push(i);
+                            }
+                        }
+                        if !changed_tiles.is_empty() {
+                            this.invalidate_nsfw_tiles(&changed_tiles, cx);
+                            if this.settings.hide_nsfw {
+                                this.reshow();
+                            }
+                        }
+                        this.reevaluating_nsfw = Some((done, total));
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.reeval_nsfw_turn.load(Relaxed) != turn {
+                    return;
+                }
+                this.reevaluating_nsfw = None;
+                this.flash_note(crate::i18n::tf("status.nsfw_eval_done", &[("n", flagged.to_string())]), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Has the writer that quitting waits for delete the prompts, in case the
@@ -602,6 +992,262 @@ impl Rosier {
             });
         })
         .detach();
+    }
+}
+
+const SLOW_FILE_US: u64 = 100_000;
+const TOP_SLOW_LIMIT: usize = 10;
+
+fn elapsed_us_u64(start: std::time::Instant) -> u64 {
+    start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+}
+
+fn format_stages(t: crate::ai_meta::ReadTiming) -> String {
+    let mut parts = Vec::new();
+    for (name, us) in [
+        ("png_info", t.png_info_us),
+        ("png_finish", t.png_finish_us),
+        ("exif", t.exif_us),
+        ("stealth", t.stealth_us),
+        ("mpv", t.video_mpv_us),
+        ("ffprobe", t.video_ffprobe_us),
+        ("parse", t.parse_us),
+    ] {
+        if us > 0 {
+            parts.push(format!("{name}={:.1}ms", us as f64 / 1000.0));
+        }
+    }
+    if parts.is_empty() { "none".into() } else { parts.join(" ") }
+}
+
+/// The threads that read the metadata of a library. Half the cores, at most
+/// six: the disk is the limit before the processor is, and the pictures being
+/// shown need the rest.
+fn rebuild_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores / 2).clamp(2, 6))
+            .thread_name(|i| format!("rosier-meta-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+#[derive(Clone)]
+struct SlowFile {
+    path: std::path::PathBuf,
+    size: u64,
+    timing: crate::ai_meta::ReadTiming,
+}
+
+#[derive(Default)]
+struct BatchProfile {
+    found: usize,
+    empty: usize,
+    comfy_nodes: usize,
+    comfy_props: usize,
+    png_info_us: u64,
+    png_finish_us: u64,
+    exif_us: u64,
+    stealth_us: u64,
+    video_mpv_us: u64,
+    video_ffprobe_us: u64,
+    parse_us: u64,
+    db_open_us: u64,
+    ai_meta_write_us: u64,
+    prompt_write_us: u64,
+    nsfw_write_us: u64,
+    commit_us: u64,
+    sources: [usize; 7],
+    top_slow: Vec<SlowFile>,
+}
+
+fn source_index(source: crate::ai_meta::ReadSource) -> usize {
+    match source {
+        crate::ai_meta::ReadSource::None => 0,
+        crate::ai_meta::ReadSource::PngText => 1,
+        crate::ai_meta::ReadSource::PngExif => 2,
+        crate::ai_meta::ReadSource::PngStealth => 3,
+        crate::ai_meta::ReadSource::Exif => 4,
+        crate::ai_meta::ReadSource::VideoMpv => 5,
+        crate::ai_meta::ReadSource::VideoFfprobe => 6,
+    }
+}
+
+fn push_top_slow(top: &mut Vec<SlowFile>, candidate: SlowFile) {
+    if top.len() >= TOP_SLOW_LIMIT && top.last().is_some_and(|last| last.timing.total_us >= candidate.timing.total_us) {
+        return;
+    }
+    top.push(candidate);
+    top.sort_by_key(|a| std::cmp::Reverse(a.timing.total_us));
+    top.truncate(TOP_SLOW_LIMIT);
+}
+
+impl BatchProfile {
+    fn record_read(&mut self, entry: &Entry, g: Option<&crate::ai_meta::Generation>, t: crate::ai_meta::ReadTiming) {
+        if let Some(m) = g {
+            self.found += 1;
+            self.comfy_nodes += m.nodes.len();
+            self.comfy_props += m.nodes.iter().map(|n| n.properties.len()).sum::<usize>();
+        } else {
+            self.empty += 1;
+        }
+        self.png_info_us += t.png_info_us;
+        self.png_finish_us += t.png_finish_us;
+        self.exif_us += t.exif_us;
+        self.stealth_us += t.stealth_us;
+        self.video_mpv_us += t.video_mpv_us;
+        self.video_ffprobe_us += t.video_ffprobe_us;
+        self.parse_us += t.parse_us;
+        self.sources[source_index(t.source)] += 1;
+        if t.total_us >= SLOW_FILE_US {
+            crate::debug_log::log_fmt(
+                "rebuild-slow",
+                format_args!(
+                    "total={:.1}ms size={} kind={} source={} stages=[{}] path={}",
+                    t.total_us as f64 / 1000.0,
+                    entry.size,
+                    t.kind.as_str(),
+                    t.source.as_str(),
+                    format_stages(t),
+                    entry.path.display(),
+                ),
+            );
+        }
+        push_top_slow(&mut self.top_slow, SlowFile { path: entry.path.clone(), size: entry.size, timing: t });
+    }
+}
+
+#[derive(Default)]
+struct RebuildProfile {
+    clear_us: u64,
+    found: usize,
+    empty: usize,
+    comfy_nodes: usize,
+    comfy_props: usize,
+    png_info_us: u64,
+    png_finish_us: u64,
+    exif_us: u64,
+    stealth_us: u64,
+    video_mpv_us: u64,
+    video_ffprobe_us: u64,
+    parse_us: u64,
+    db_open_us: u64,
+    ai_meta_write_us: u64,
+    prompt_write_us: u64,
+    nsfw_write_us: u64,
+    commit_us: u64,
+    ui_us: u64,
+    sources: [usize; 7],
+    top_slow: Vec<SlowFile>,
+}
+
+impl RebuildProfile {
+    fn merge(&mut self, batch: BatchProfile, ui_us: u64) {
+        self.found += batch.found;
+        self.empty += batch.empty;
+        self.comfy_nodes += batch.comfy_nodes;
+        self.comfy_props += batch.comfy_props;
+        self.png_info_us += batch.png_info_us;
+        self.png_finish_us += batch.png_finish_us;
+        self.exif_us += batch.exif_us;
+        self.stealth_us += batch.stealth_us;
+        self.video_mpv_us += batch.video_mpv_us;
+        self.video_ffprobe_us += batch.video_ffprobe_us;
+        self.parse_us += batch.parse_us;
+        self.db_open_us += batch.db_open_us;
+        self.ai_meta_write_us += batch.ai_meta_write_us;
+        self.prompt_write_us += batch.prompt_write_us;
+        self.nsfw_write_us += batch.nsfw_write_us;
+        self.commit_us += batch.commit_us;
+        self.ui_us += ui_us;
+        for (dst, src) in self.sources.iter_mut().zip(batch.sources) {
+            *dst += src;
+        }
+        for slow in batch.top_slow {
+            push_top_slow(&mut self.top_slow, slow);
+        }
+    }
+
+    fn log_summary(&self, done: usize, total: usize, total_us: u64, cancelled: bool) {
+        let rate = if total_us > 0 { done as f64 / (total_us as f64 / 1_000_000.0) } else { 0.0 };
+        let pct = |us: u64| if total_us > 0 { us as f64 * 100.0 / total_us as f64 } else { 0.0 };
+        crate::debug_log::log_fmt(
+            "rebuild",
+            format_args!(
+                "done {done}/{total} cancelled={cancelled} total={:.1}ms ({rate:.1} files/s) found={} empty={} comfy_nodes={} comfy_props={}",
+                total_us as f64 / 1000.0,
+                self.found,
+                self.empty,
+                self.comfy_nodes,
+                self.comfy_props,
+            ),
+        );
+        crate::debug_log::log_fmt(
+            "rebuild",
+            format_args!(
+                "totals: clear_db={:.1}ms ({:.1}%) png_info={:.1}ms ({:.1}%) png_finish={:.1}ms ({:.1}%) exif={:.1}ms ({:.1}%) stealth={:.1}ms ({:.1}%) mpv={:.1}ms ({:.1}%) ffprobe={:.1}ms ({:.1}%) parse={:.1}ms ({:.1}%) db_open={:.1}ms ({:.1}%) ai_write={:.1}ms ({:.1}%) prompt_write={:.1}ms ({:.1}%) nsfw_write={:.1}ms ({:.1}%) commit={:.1}ms ({:.1}%) ui={:.1}ms ({:.1}%)",
+                self.clear_us as f64 / 1000.0,
+                pct(self.clear_us),
+                self.png_info_us as f64 / 1000.0,
+                pct(self.png_info_us),
+                self.png_finish_us as f64 / 1000.0,
+                pct(self.png_finish_us),
+                self.exif_us as f64 / 1000.0,
+                pct(self.exif_us),
+                self.stealth_us as f64 / 1000.0,
+                pct(self.stealth_us),
+                self.video_mpv_us as f64 / 1000.0,
+                pct(self.video_mpv_us),
+                self.video_ffprobe_us as f64 / 1000.0,
+                pct(self.video_ffprobe_us),
+                self.parse_us as f64 / 1000.0,
+                pct(self.parse_us),
+                self.db_open_us as f64 / 1000.0,
+                pct(self.db_open_us),
+                self.ai_meta_write_us as f64 / 1000.0,
+                pct(self.ai_meta_write_us),
+                self.prompt_write_us as f64 / 1000.0,
+                pct(self.prompt_write_us),
+                self.nsfw_write_us as f64 / 1000.0,
+                pct(self.nsfw_write_us),
+                self.commit_us as f64 / 1000.0,
+                pct(self.commit_us),
+                self.ui_us as f64 / 1000.0,
+                pct(self.ui_us),
+            ),
+        );
+        crate::debug_log::log_fmt(
+            "rebuild",
+            format_args!(
+                "sources: none={} png_text={} png_exif={} png_stealth={} exif={} video_mpv={} video_ffprobe={}",
+                self.sources[0],
+                self.sources[1],
+                self.sources[2],
+                self.sources[3],
+                self.sources[4],
+                self.sources[5],
+                self.sources[6],
+            ),
+        );
+        for (idx, slow) in self.top_slow.iter().enumerate() {
+            crate::debug_log::log_fmt(
+                "rebuild-top",
+                format_args!(
+                    "#{rank} total={:.1}ms size={} kind={} source={} stages=[{}] path={}",
+                    slow.timing.total_us as f64 / 1000.0,
+                    slow.size,
+                    slow.timing.kind.as_str(),
+                    slow.timing.source.as_str(),
+                    format_stages(slow.timing),
+                    slow.path.display(),
+                    rank = idx + 1,
+                ),
+            );
+        }
     }
 }
 

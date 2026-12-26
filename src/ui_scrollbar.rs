@@ -8,11 +8,17 @@ use crate::grid::Scrollbar;
 use crate::theme;
 use crate::ui::DrawnAs as _;
 
-/// Which scrollbar, as the library's is still there behind the settings.
+/// Which scrollbar, as the library's is still there behind dialogs and side
+/// panes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bar {
     Library,
+    Sidebar,
+    Inspector,
     Settings,
+    Models,
+    ModelsYaml,
+    ModelsFolders,
 }
 
 impl Rosier {
@@ -30,7 +36,12 @@ impl Rosier {
         let view = cx.entity().downgrade();
         let name = match bar {
             Bar::Library => "library-scrollbar",
+            Bar::Sidebar => "sidebar-scrollbar",
+            Bar::Inspector => "inspector-scrollbar",
             Bar::Settings => "settings-scrollbar",
+            Bar::Models => "models-scrollbar",
+            Bar::ModelsYaml => "models-yaml-scrollbar",
+            Bar::ModelsFolders => "models-folders-scrollbar",
         };
         div().drawn_as(move || name.to_string()).absolute().w(px(10.0)).child(
             canvas(
@@ -112,6 +123,18 @@ impl Rosier {
             )
             .size_full(),
         )
+    }
+
+    /// A scrollbar driven by a `gpui::ScrollHandle`.
+    pub(crate) fn scroll_scrollbar(&self, bar: Bar, handle: &gpui::ScrollHandle, cx: &mut Context<Self>) -> Div {
+        let (at, to) = (handle.clone(), handle.clone());
+        let measure = move || {
+            let seen = f32::from(at.bounds().size.height);
+            (seen, seen + f32::from(at.max_offset().y), -f32::from(at.offset().y))
+        };
+        self.scrollbar_for(bar, measure, cx, move |top| {
+            to.set_offset(point(px(0.0), px(-top)));
+        })
     }
 
     /// The scrollbar beside a list in the settings.

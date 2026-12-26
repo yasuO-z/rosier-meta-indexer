@@ -155,6 +155,120 @@ CREATE TABLE IF NOT EXISTS playlist_item (
 -- Deleting an item looks its rows here up by item alone. Without this, a
 -- folder taken out read every favorite once per file in it.
 CREATE INDEX IF NOT EXISTS playlist_item_item ON playlist_item(item_id);
+-- Structured AI generation metadata extracted from images and videos.
+CREATE TABLE IF NOT EXISTS ai_meta (
+    item_id        INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+    tool           TEXT NOT NULL,
+    prompt         TEXT NOT NULL DEFAULT '',
+    negative       TEXT NOT NULL DEFAULT '',
+    prompt_fold    TEXT NOT NULL DEFAULT '',
+    negative_fold  TEXT NOT NULL DEFAULT '',
+    steps          INTEGER,
+    sampler        TEXT,
+    cfg_scale      REAL,
+    seed           INTEGER,
+    model          TEXT,
+    model_hash     TEXT,
+    aesthetic      REAL,
+    hypernet       TEXT,
+    hypernet_str   REAL,
+    clip_skip      INTEGER,
+    ensd           INTEGER,
+    batch_size     INTEGER,
+    batch_pos      INTEGER,
+    settings_line  TEXT,
+    workflow_json  TEXT,
+    no_metadata    INTEGER NOT NULL DEFAULT 0,
+    has_error      INTEGER NOT NULL DEFAULT 0,
+    parser_ver     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ai_meta_sampler ON ai_meta(sampler);
+CREATE INDEX IF NOT EXISTS ai_meta_model ON ai_meta(model);
+CREATE INDEX IF NOT EXISTS ai_meta_model_hash ON ai_meta(model_hash);
+CREATE INDEX IF NOT EXISTS ai_meta_seed ON ai_meta(seed);
+-- ComfyUI workflow nodes and their input properties.
+CREATE TABLE IF NOT EXISTS comfy_node (
+    id      INTEGER PRIMARY KEY,
+    item_id INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    name    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS comfy_node_item ON comfy_node(item_id);
+CREATE INDEX IF NOT EXISTS comfy_node_name ON comfy_node(name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS comfy_node_prop (
+    id      INTEGER PRIMARY KEY,
+    node_id INTEGER NOT NULL REFERENCES comfy_node(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL,
+    value   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS comfy_node_prop_node ON comfy_node_prop(node_id);
+CREATE INDEX IF NOT EXISTS comfy_node_prop_name ON comfy_node_prop(name COLLATE NOCASE);
+-- NSFW state per item: 1 manual NSFW, 2 auto-detected NSFW, -1 manual SFW override.
+CREATE TABLE IF NOT EXISTS nsfw (
+    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+    state   INTEGER NOT NULL CHECK (state IN (-1, 1, 2))
+);
+-- User-defined custom tags and item-tag relations.
+CREATE TABLE IF NOT EXISTS tag (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS item_tag (
+    item_id INTEGER NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,
+    PRIMARY KEY (item_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS item_tag_tag ON item_tag(tag_id);
+-- Saved search and filter queries serialized as JSON.
+CREATE TABLE IF NOT EXISTS saved_query (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    query_json TEXT NOT NULL,
+    created    INTEGER NOT NULL,
+    modified   INTEGER NOT NULL
+);
+-- Local AI model folders and cached file metadata / hashes (Phase 6a).
+CREATE TABLE IF NOT EXISTS model_folder (
+    id       INTEGER PRIMARY KEY,
+    path     BLOB NOT NULL UNIQUE,
+    category TEXT
+);
+CREATE TABLE IF NOT EXISTS local_model (
+    id           INTEGER PRIMARY KEY,
+    folder_id    INTEGER NOT NULL REFERENCES model_folder(id) ON DELETE CASCADE,
+    path         BLOB NOT NULL UNIQUE,
+    filename     TEXT NOT NULL,
+    category     TEXT,
+    file_size    INTEGER NOT NULL,
+    mtime        INTEGER NOT NULL,
+    sha256       TEXT,
+    autov2       TEXT,
+    legacy_hash  TEXT,
+    preview_path BLOB,
+    base_model   TEXT,
+    tags_json    TEXT
+);
+CREATE INDEX IF NOT EXISTS local_model_autov2 ON local_model(autov2);
+CREATE INDEX IF NOT EXISTS local_model_sha256 ON local_model(sha256);
+-- Opt-in Civitai model-version metadata cache (Phase 6b).
+CREATE TABLE IF NOT EXISTS civitai_cache (
+    hash          TEXT PRIMARY KEY,
+    model_id      INTEGER,
+    version_id    INTEGER,
+    model_name    TEXT,
+    version_name  TEXT,
+    model_type    TEXT,
+    base_model    TEXT,
+    trained_json  TEXT,
+    preview_url   TEXT,
+    preview_video INTEGER NOT NULL DEFAULT 0,
+    preview_nsfw  INTEGER NOT NULL DEFAULT 0,
+    source_host   TEXT NOT NULL,
+    not_found     INTEGER NOT NULL DEFAULT 0,
+    tried_red     INTEGER NOT NULL DEFAULT 0,
+    queried_hash  TEXT,
+    synced_at     INTEGER NOT NULL
+);
 ";
 
 /// Opens the database at `path`, creating it and its tables if needed.
@@ -208,6 +322,15 @@ fn migrate(conn: &Connection) -> Result<()> {
                 WHERE lower(substr(CAST(path AS TEXT), -4)) = '.png');
              PRAGMA user_version = 2;",
         )?;
+    }
+    if version < 3 {
+        conn.execute_batch("PRAGMA user_version = 3;")?;
+    }
+    if version < 4 {
+        conn.execute_batch("PRAGMA user_version = 4;")?;
+    }
+    if version < 5 {
+        conn.execute_batch("PRAGMA user_version = 5;")?;
     }
     Ok(())
 }
@@ -451,11 +574,19 @@ impl Marked {
     }
 }
 
-/// Those with stars, favorites, hidden files, turns and bookmarks.
+/// Those with stars, favorites, hidden files, manual NSFW/SFW marks, custom tags, turns and bookmarks.
 pub fn marked(conn: &Connection) -> Result<Marked> {
     let mut ids = hidden_items(conn)?;
     ids.extend(favorites(conn)?);
     ids.extend(ratings(conn)?.into_keys());
+    let mut st = conn.prepare("SELECT item_id FROM nsfw WHERE state IN (-1, 1)")?;
+    for row in st.query_map([], |r| r.get::<_, i64>(0))? {
+        ids.insert(row?);
+    }
+    let mut st = conn.prepare("SELECT DISTINCT item_id FROM item_tag")?;
+    for row in st.query_map([], |r| r.get::<_, i64>(0))? {
+        ids.insert(row?);
+    }
     Ok(Marked { ids, paths: turns(conn)?.into_keys().chain(bookmarks(conn)?.into_keys()).collect() })
 }
 
@@ -774,6 +905,324 @@ pub fn forget_prompts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Loads structured AI generation metadata (including ComfyUI nodes) for
+/// `item_id`. Returns `Ok(Some(None))` when scanned with no metadata, and
+/// `Ok(None)` when the item has not been parsed into `ai_meta` yet.
+pub fn get_ai_meta(conn: &Connection, item_id: i64) -> Result<Option<Option<crate::ai_meta::Generation>>> {
+    let row = conn
+        .query_row(
+            "SELECT tool, prompt, negative, steps, sampler, cfg_scale, seed, model, model_hash,
+                    aesthetic, hypernet, hypernet_str, clip_skip, ensd, batch_size, batch_pos,
+                    settings_line, workflow_json, no_metadata
+             FROM ai_meta WHERE item_id = ?1",
+            [item_id],
+            |r| {
+                let no_meta: i64 = r.get(18)?;
+                if no_meta != 0 {
+                    return Ok(None);
+                }
+                let neg: String = r.get(2)?;
+                Ok(Some(crate::ai_meta::Generation {
+                    tool: r.get(0)?,
+                    prompt: r.get(1)?,
+                    negative: (!neg.is_empty()).then_some(neg),
+                    steps: r.get(3)?,
+                    sampler: r.get(4)?,
+                    cfg_scale: r.get(5)?,
+                    seed: r.get(6)?,
+                    model: r.get(7)?,
+                    model_hash: r.get(8)?,
+                    aesthetic: r.get(9)?,
+                    hypernet: r.get(10)?,
+                    hypernet_str: r.get(11)?,
+                    clip_skip: r.get(12)?,
+                    ensd: r.get(13)?,
+                    batch_size: r.get(14)?,
+                    batch_pos: r.get(15)?,
+                    settings: r.get(16)?,
+                    workflow_json: r.get(17)?,
+                    nodes: Vec::new(),
+                }))
+            },
+        )
+        .optional()?;
+    let Some(meta) = row else { return Ok(None) };
+    let Some(mut g) = meta else { return Ok(Some(None)) };
+    let mut node_st = conn.prepare("SELECT id, node_id, name FROM comfy_node WHERE item_id = ?1 ORDER BY id")?;
+    let mut prop_st = conn.prepare("SELECT name, value FROM comfy_node_prop WHERE node_id = ?1 ORDER BY id")?;
+    let node_rows: Vec<(i64, String, String)> =
+        node_st.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    for (db_id, node_id, name) in node_rows {
+        let properties: Vec<(String, String)> =
+            prop_st.query_map([db_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        g.nodes.push(crate::ai_meta::ComfyNode { node_id, name, properties });
+    }
+    Ok(Some(Some(g)))
+}
+
+/// Saves structured AI generation metadata and ComfyUI nodes for `read` if it
+/// has not changed on disk since scanning.
+pub fn set_ai_meta_if_unchanged(
+    conn: &Connection,
+    read: &Entry,
+    meta: Option<&crate::ai_meta::Generation>,
+    store_workflow: bool,
+) -> Result<bool> {
+    let mut stored = false;
+    all_or_nothing(conn, || {
+        let (size, mtime, path) = (read.size as i64, read.mtime as i64, path_blob(&read.path));
+        let unchanged: bool = conn.query_row(
+            &format!("SELECT {STILL_THAT_FILE}"),
+            params![read.id, size, mtime, read.mtime_ns, path],
+            |r| r.get(0),
+        )?;
+        if !unchanged {
+            return Ok(());
+        }
+        match meta {
+            None => {
+                conn.execute(
+                    "INSERT INTO ai_meta (item_id, tool, no_metadata) VALUES (?1, '', 1)
+                     ON CONFLICT(item_id) DO UPDATE SET
+                         tool = '', prompt = '', negative = '', prompt_fold = '', negative_fold = '',
+                         steps = NULL, sampler = NULL, cfg_scale = NULL, seed = NULL, model = NULL,
+                         model_hash = NULL, aesthetic = NULL, hypernet = NULL, hypernet_str = NULL,
+                         clip_skip = NULL, ensd = NULL, batch_size = NULL, batch_pos = NULL,
+                         settings_line = NULL, workflow_json = NULL, no_metadata = 1, has_error = 0",
+                    [read.id],
+                )?;
+                conn.execute("DELETE FROM comfy_node WHERE item_id = ?1", [read.id])?;
+            }
+            Some(g) => {
+                let neg = g.negative.as_deref().unwrap_or("");
+                let prompt_fold = crate::query::fold(&g.prompt);
+                let negative_fold = crate::query::fold(neg);
+                let workflow = store_workflow.then_some(g.workflow_json.as_deref()).flatten();
+                conn.execute(
+                    "INSERT INTO ai_meta (
+                        item_id, tool, prompt, negative, prompt_fold, negative_fold,
+                        steps, sampler, cfg_scale, seed, model, model_hash,
+                        aesthetic, hypernet, hypernet_str, clip_skip, ensd,
+                        batch_size, batch_pos, settings_line, workflow_json, no_metadata, has_error
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, 0)
+                     ON CONFLICT(item_id) DO UPDATE SET
+                        tool = excluded.tool, prompt = excluded.prompt, negative = excluded.negative,
+                        prompt_fold = excluded.prompt_fold, negative_fold = excluded.negative_fold,
+                        steps = excluded.steps, sampler = excluded.sampler, cfg_scale = excluded.cfg_scale,
+                        seed = excluded.seed, model = excluded.model, model_hash = excluded.model_hash,
+                        aesthetic = excluded.aesthetic, hypernet = excluded.hypernet,
+                        hypernet_str = excluded.hypernet_str, clip_skip = excluded.clip_skip,
+                        ensd = excluded.ensd, batch_size = excluded.batch_size, batch_pos = excluded.batch_pos,
+                        settings_line = excluded.settings_line, workflow_json = excluded.workflow_json,
+                        no_metadata = 0, has_error = 0",
+                    params![
+                        read.id,
+                        g.tool,
+                        g.prompt,
+                        neg,
+                        prompt_fold,
+                        negative_fold,
+                        g.steps,
+                        g.sampler,
+                        g.cfg_scale,
+                        g.seed,
+                        g.model,
+                        g.model_hash,
+                        g.aesthetic,
+                        g.hypernet,
+                        g.hypernet_str,
+                        g.clip_skip,
+                        g.ensd,
+                        g.batch_size,
+                        g.batch_pos,
+                        g.settings,
+                        workflow
+                    ],
+                )?;
+                conn.execute("DELETE FROM comfy_node WHERE item_id = ?1", [read.id])?;
+                let mut ins_node =
+                    conn.prepare_cached("INSERT INTO comfy_node (item_id, node_id, name) VALUES (?1, ?2, ?3)")?;
+                let mut ins_prop =
+                    conn.prepare_cached("INSERT INTO comfy_node_prop (node_id, name, value) VALUES (?1, ?2, ?3)")?;
+                for node in &g.nodes {
+                    ins_node.execute(params![read.id, node.node_id, node.name])?;
+                    let db_node_id = conn.last_insert_rowid();
+                    for (k, v) in &node.properties {
+                        ins_prop.execute(params![db_node_id, k, v])?;
+                    }
+                }
+            }
+        }
+        stored = true;
+        Ok(())
+    })?;
+    Ok(stored)
+}
+
+/// Drops all cached extracted AI metadata and ComfyUI nodes while preserving
+/// user-defined data (favorites, ratings, nsfw, tags, hidden items).
+pub fn clear_all_ai_meta(conn: &Connection) -> Result<()> {
+    all_or_nothing(conn, || {
+        conn.execute_batch("DELETE FROM comfy_node; DELETE FROM ai_meta; DELETE FROM prompt;")?;
+        Ok(())
+    })
+}
+
+/// Loads lightweight structured AI metadata for all indexed items into memory.
+pub fn all_item_meta(conn: &Connection) -> Result<HashMap<i64, crate::query::ItemMeta>> {
+    let mut st = conn.prepare(
+        "SELECT item_id, tool, prompt_fold, negative_fold, steps, sampler, cfg_scale, seed,
+                model, model_hash, aesthetic, hypernet, hypernet_str, no_metadata
+         FROM ai_meta",
+    )?;
+    let mut out = HashMap::new();
+    let rows = st.query_map([], |r| {
+        let no_meta: i64 = r.get(13)?;
+        Ok((
+            r.get::<_, i64>(0)?,
+            crate::query::ItemMeta {
+                tool: r.get::<_, String>(1)?.into_boxed_str(),
+                prompt_fold: r.get::<_, String>(2)?.into_boxed_str(),
+                negative_fold: r.get::<_, String>(3)?.into_boxed_str(),
+                steps: r.get(4)?,
+                sampler: r.get::<_, Option<String>>(5)?.map(Into::into),
+                cfg_scale: r.get(6)?,
+                seed: r.get(7)?,
+                model: r.get::<_, Option<String>>(8)?.map(Into::into),
+                model_hash: r.get::<_, Option<String>>(9)?.map(Into::into),
+                aesthetic: r.get(10)?,
+                hypernet: r.get::<_, Option<String>>(11)?.map(Into::into),
+                hypernet_str: r.get(12)?,
+                no_metadata: no_meta != 0,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (id, meta) = row?;
+        out.insert(id, meta);
+    }
+    Ok(out)
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn wildcard_to_like(s: &str) -> String {
+    escape_like(s).replace('*', "%").replace('?', "_")
+}
+
+/// Evaluates ComfyUI node filter rules via SQLite `INTERSECT` / `UNION` / `EXCEPT`
+/// and returns matching `item_id`s.
+pub fn query_comfy_nodes(conn: &Connection, rules: &[crate::query::NodeRule]) -> Result<HashSet<i64>> {
+    use crate::query::{NodeCmp, NodeOp};
+    let effective: Vec<&crate::query::NodeRule> = rules.iter().filter(|r| r.is_effective()).collect();
+    if effective.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(effective.len());
+    let mut binds: Vec<String> = Vec::new();
+    for (idx, rule) in effective.iter().enumerate() {
+        let node = rule.node.trim();
+        let prop = rule.property.trim();
+        let val = rule.value.trim();
+        let need_prop = !prop.is_empty() || !val.is_empty();
+        let mut wheres: Vec<&str> = Vec::new();
+        if !node.is_empty() {
+            if node.contains(['*', '?']) {
+                wheres.push("n.name LIKE ? ESCAPE '\\'");
+                binds.push(wildcard_to_like(node));
+            } else {
+                wheres.push("n.name = ? COLLATE NOCASE");
+                binds.push(node.to_string());
+            }
+        }
+        if !prop.is_empty() {
+            if prop.contains(['*', '?']) {
+                wheres.push("p.name LIKE ? ESCAPE '\\'");
+                binds.push(wildcard_to_like(prop));
+            } else {
+                wheres.push("p.name = ? COLLATE NOCASE");
+                binds.push(prop.to_string());
+            }
+        }
+        if !val.is_empty() {
+            match rule.cmp {
+                NodeCmp::Contains => {
+                    wheres.push("p.value LIKE ? ESCAPE '\\'");
+                    binds.push(format!("%{}%", escape_like(val)));
+                }
+                NodeCmp::StartsWith => {
+                    wheres.push("p.value LIKE ? ESCAPE '\\'");
+                    binds.push(format!("{}%", escape_like(val)));
+                }
+                NodeCmp::EndsWith => {
+                    wheres.push("p.value LIKE ? ESCAPE '\\'");
+                    binds.push(format!("%{}", escape_like(val)));
+                }
+                NodeCmp::Equals => {
+                    if val.contains(['*', '?']) {
+                        wheres.push("p.value LIKE ? ESCAPE '\\'");
+                        binds.push(wildcard_to_like(val));
+                    } else {
+                        wheres.push("p.value = ? COLLATE NOCASE");
+                        binds.push(val.to_string());
+                    }
+                }
+            }
+        }
+        let join = if need_prop { "INNER JOIN comfy_node_prop p ON p.node_id = n.id " } else { "" };
+        let sub = format!("SELECT DISTINCT n.item_id FROM comfy_node n {join}WHERE {}", wheres.join(" AND "));
+        if idx == 0 {
+            if rule.op == NodeOp::Not {
+                parts.push(format!("SELECT id AS item_id FROM item WHERE missing = 0 EXCEPT {sub}"));
+            } else {
+                parts.push(sub);
+            }
+        } else {
+            parts.push(format!("{} {sub}", rule.op.sql()));
+        }
+    }
+    let sql = parts.join(" ");
+    let mut st = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+    let rows = st.query_map(param_refs.as_slice(), |r| r.get::<_, i64>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Returns distinct ComfyUI node names matching `prefix` for autocomplete.
+pub fn comfy_node_names(conn: &Connection, prefix: &str, limit: usize) -> Result<Vec<String>> {
+    let pat = format!("%{}%", escape_like(prefix.trim()));
+    let mut st = conn.prepare(
+        "SELECT DISTINCT name FROM comfy_node WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![pat, limit as i64], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Returns distinct ComfyUI property names (optionally scoped to `node_name`)
+/// matching `prefix` for autocomplete.
+pub fn comfy_prop_names(conn: &Connection, node_name: &str, prefix: &str, limit: usize) -> Result<Vec<String>> {
+    let pat = format!("%{}%", escape_like(prefix.trim()));
+    let node = node_name.trim();
+    if node.is_empty() {
+        let mut st = conn.prepare(
+            "SELECT DISTINCT name FROM comfy_node_prop WHERE name LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![pat, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    } else {
+        let mut st = conn.prepare(
+            "SELECT DISTINCT p.name FROM comfy_node_prop p
+             INNER JOIN comfy_node n ON n.id = p.node_id
+             WHERE n.name = ?1 COLLATE NOCASE AND p.name LIKE ?2 ESCAPE '\\'
+             ORDER BY p.name COLLATE NOCASE LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![node, pat, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
 /// Keeps the length of the video or the page count of the book `read`, if it is
 /// unchanged (see `keep_if_unchanged`).
 pub fn set_duration_if_unchanged(conn: &Connection, read: &Entry, duration: f64) -> Result<bool> {
@@ -870,6 +1319,547 @@ pub fn set_hidden_item(conn: &Connection, item_id: i64, hidden: bool) -> Result<
         conn.execute("DELETE FROM hidden_item WHERE item_id = ?1", [item_id])?;
     }
     Ok(())
+}
+
+/// NSFW classifications of every marked file, by item id.
+pub fn nsfw(conn: &Connection) -> Result<HashMap<i64, crate::nsfw::NsfwState>> {
+    let mut st = conn.prepare("SELECT item_id, state FROM nsfw")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, state) = row?;
+        if let Some(state) = crate::nsfw::NsfwState::from_db(state) {
+            out.insert(id, state);
+        }
+    }
+    Ok(out)
+}
+
+/// Sets or clears an item's NSFW classification (manual or auto).
+pub fn set_nsfw(conn: &Connection, item_id: i64, state: Option<crate::nsfw::NsfwState>) -> Result<()> {
+    match state {
+        Some(state) => {
+            conn.execute(
+                "INSERT OR REPLACE INTO nsfw (item_id, state) VALUES (?1, ?2)",
+                params![item_id, state.to_db()],
+            )?;
+        }
+        None => {
+            conn.execute("DELETE FROM nsfw WHERE item_id = ?1", [item_id])?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies keyword auto-NSFW detection without overriding manual marks (`-1` or `1`).
+/// Returns whether the stored row changed.
+pub fn set_auto_nsfw(conn: &Connection, item_id: i64, matched: bool) -> Result<bool> {
+    let changed = if matched {
+        conn.execute("INSERT INTO nsfw (item_id, state) VALUES (?1, 2) ON CONFLICT(item_id) DO NOTHING", [item_id])?
+    } else {
+        conn.execute("DELETE FROM nsfw WHERE item_id = ?1 AND state = 2", [item_id])?
+    };
+    Ok(changed > 0)
+}
+
+/// Deletes all auto-detected NSFW marks while keeping manual NSFW/SFW marks.
+#[cfg(test)]
+pub fn clear_auto_nsfw(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM nsfw WHERE state = 2", [])?;
+    Ok(())
+}
+
+/// Stored raw `ai_meta.prompt` and folded `prompt.text` per item.
+pub type StoredPrompts = HashMap<i64, (Option<String>, Option<String>)>;
+
+/// Returns stored raw `ai_meta.prompt` and folded `prompt.text` per item for NSFW re-evaluation.
+pub fn stored_prompts_for_nsfw(conn: &Connection) -> Result<StoredPrompts> {
+    let mut out: StoredPrompts = HashMap::new();
+    let mut st = conn.prepare("SELECT item_id, prompt FROM ai_meta WHERE prompt != ''")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, text) = row?;
+        out.entry(id).or_default().0 = Some(text);
+    }
+    let mut st = conn.prepare("SELECT item_id, text FROM prompt WHERE text != ''")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, text) = row?;
+        out.entry(id).or_default().1 = Some(text);
+    }
+    Ok(out)
+}
+
+/// All user-defined tags sorted case-insensitively by name.
+pub fn tags(conn: &Connection) -> Result<Vec<crate::tags::Tag>> {
+    let mut st = conn.prepare("SELECT id, name FROM tag ORDER BY name COLLATE NOCASE, id")?;
+    let rows = st.query_map([], |r| Ok(crate::tags::Tag { id: r.get(0)?, name: r.get(1)? }))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// All item-to-tag associations grouped by `item_id`.
+pub fn item_tags(conn: &Connection) -> Result<HashMap<i64, Vec<i64>>> {
+    let mut st = conn.prepare("SELECT item_id, tag_id FROM item_tag ORDER BY item_id, tag_id")?;
+    let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        let (item_id, tag_id) = row?;
+        out.entry(item_id).or_default().push(tag_id);
+    }
+    Ok(out)
+}
+
+/// Creates `name` if it does not already exist (case-insensitively) and returns the tag row.
+pub fn ensure_tag(conn: &Connection, name: &str) -> Result<crate::tags::Tag> {
+    conn.execute("INSERT OR IGNORE INTO tag (name) VALUES (?1)", [name])?;
+    let tag = conn.query_row("SELECT id, name FROM tag WHERE name = ?1 COLLATE NOCASE", [name], |r| {
+        Ok(crate::tags::Tag { id: r.get(0)?, name: r.get(1)? })
+    })?;
+    Ok(tag)
+}
+
+pub fn rename_tag(conn: &Connection, tag_id: i64, new_name: &str) -> Result<()> {
+    conn.execute("UPDATE tag SET name = ?2 WHERE id = ?1", params![tag_id, new_name])?;
+    Ok(())
+}
+
+pub fn delete_tag(conn: &Connection, tag_id: i64) -> Result<()> {
+    conn.execute("DELETE FROM tag WHERE id = ?1", [tag_id])?;
+    Ok(())
+}
+
+pub fn add_item_tag(conn: &Connection, item_id: i64, tag_id: i64) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO item_tag (item_id, tag_id) VALUES (?1, ?2)", params![item_id, tag_id])?;
+    Ok(())
+}
+
+pub fn remove_item_tag(conn: &Connection, item_id: i64, tag_id: i64) -> Result<()> {
+    conn.execute("DELETE FROM item_tag WHERE item_id = ?1 AND tag_id = ?2", params![item_id, tag_id])?;
+    Ok(())
+}
+
+/// All saved queries ordered case-insensitively by name. Corrupt JSON rows are
+/// logged and skipped so one bad row cannot block library loading.
+pub fn saved_queries(conn: &Connection) -> Result<Vec<crate::saved_query::SavedQuery>> {
+    let mut st = conn
+        .prepare("SELECT id, name, query_json, created, modified FROM saved_query ORDER BY name COLLATE NOCASE, id")?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, json, created, modified) = row?;
+        match crate::saved_query::SavedQueryPayload::from_json(&json) {
+            Ok(payload) => out.push(crate::saved_query::SavedQuery { id, name, payload, created, modified }),
+            Err(e) => log::warn!("skipping invalid saved_query #{id} ({name}): {e:#}"),
+        }
+    }
+    Ok(out)
+}
+
+/// Inserts or updates a saved query by case-insensitive name and returns the stored row.
+pub fn upsert_saved_query(
+    conn: &Connection,
+    name: &str,
+    query_json: &str,
+    created: i64,
+    modified: i64,
+) -> Result<crate::saved_query::SavedQuery> {
+    conn.execute(
+        "INSERT INTO saved_query (name, query_json, created, modified) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(name) DO UPDATE SET query_json = excluded.query_json, modified = excluded.modified",
+        params![name, query_json, created, modified],
+    )?;
+    let (id, stored_name, json, stored_created, stored_modified) = conn.query_row(
+        "SELECT id, name, query_json, created, modified FROM saved_query WHERE name = ?1 COLLATE NOCASE",
+        [name],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    let payload = crate::saved_query::SavedQueryPayload::from_json(&json)?;
+    Ok(crate::saved_query::SavedQuery {
+        id,
+        name: stored_name,
+        payload,
+        created: stored_created,
+        modified: stored_modified,
+    })
+}
+
+pub fn rename_saved_query(conn: &Connection, id: i64, new_name: &str, modified: i64) -> Result<()> {
+    conn.execute("UPDATE saved_query SET name = ?2, modified = ?3 WHERE id = ?1", params![id, new_name, modified])?;
+    Ok(())
+}
+
+pub fn delete_saved_query(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM saved_query WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Returns `(item_id, text)` prompt entries for aggregation, excluding missing
+/// and hidden items (and NSFW-flagged items when `hide_nsfw` is true).
+pub fn prompt_corpus(
+    conn: &Connection,
+    source: crate::prompts::PromptSource,
+    hide_nsfw: bool,
+) -> Result<Vec<(i64, String)>> {
+    let nsfw_clause = if hide_nsfw {
+        " AND NOT EXISTS (SELECT 1 FROM nsfw n WHERE n.item_id = i.id AND n.state IN (1, 2))"
+    } else {
+        ""
+    };
+    let sql = match source {
+        crate::prompts::PromptSource::Positive => format!(
+            "SELECT a.item_id, a.prompt
+             FROM ai_meta a
+             JOIN item i ON i.id = a.item_id
+             WHERE i.missing = 0 AND trim(a.prompt) != ''
+               AND NOT EXISTS (SELECT 1 FROM hidden_item h WHERE h.item_id = i.id){nsfw_clause}"
+        ),
+        crate::prompts::PromptSource::Negative => format!(
+            "SELECT a.item_id, a.negative
+             FROM ai_meta a
+             JOIN item i ON i.id = a.item_id
+             WHERE i.missing = 0 AND trim(a.negative) != ''
+               AND NOT EXISTS (SELECT 1 FROM hidden_item h WHERE h.item_id = i.id){nsfw_clause}"
+        ),
+        crate::prompts::PromptSource::ComfyNode => format!(
+            "SELECT DISTINCT n.item_id, p.value
+             FROM comfy_node n
+             JOIN comfy_node_prop p ON p.node_id = n.id
+             JOIN item i ON i.id = n.item_id
+             WHERE i.missing = 0
+               AND lower(p.name) IN ('text','prompt','positive','negative','text_g','text_l','text_positive','text_negative','clip_l','t5xxl')
+               AND trim(p.value) != ''
+               AND NOT EXISTS (SELECT 1 FROM hidden_item h WHERE h.item_id = i.id){nsfw_clause}"
+        ),
+    };
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// All configured local model folders ordered by id.
+pub fn model_folders(conn: &Connection) -> Result<Vec<crate::models::ModelFolder>> {
+    let mut st = conn.prepare("SELECT id, path, category FROM model_folder ORDER BY id")?;
+    let rows = st.query_map([], |r| {
+        Ok(crate::models::ModelFolder { id: r.get(0)?, path: blob_path(r.get(1)?), category: r.get(2)? })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Inserts or updates a local model folder and returns the stored row.
+pub fn add_model_folder(conn: &Connection, path: &Path, category: Option<&str>) -> Result<crate::models::ModelFolder> {
+    let canon = crate::media::canonical_or_original(path);
+    let cat = category.map(str::trim).filter(|s| !s.is_empty());
+    conn.execute(
+        "INSERT INTO model_folder (path, category) VALUES (?1, ?2)
+         ON CONFLICT(path) DO UPDATE SET category = COALESCE(excluded.category, model_folder.category)",
+        params![path_blob(&canon), cat],
+    )?;
+    let row =
+        conn.query_row("SELECT id, path, category FROM model_folder WHERE path = ?1", [path_blob(&canon)], |r| {
+            Ok(crate::models::ModelFolder { id: r.get(0)?, path: blob_path(r.get(1)?), category: r.get(2)? })
+        })?;
+    Ok(row)
+}
+
+/// Removes a model folder; its `local_model` rows cascade-delete.
+pub fn remove_model_folder(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM model_folder WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// All scanned local model records ordered case-insensitively by filename.
+pub fn local_models(conn: &Connection) -> Result<Vec<crate::models::LocalModel>> {
+    let mut st = conn.prepare(
+        "SELECT id, folder_id, path, filename, category, file_size, mtime,
+                sha256, autov2, legacy_hash, preview_path, base_model, tags_json
+         FROM local_model
+         ORDER BY filename COLLATE NOCASE, path",
+    )?;
+    let rows = st.query_map([], |r| {
+        let preview: Option<Vec<u8>> = r.get(10)?;
+        let tags_json: Option<String> = r.get(12)?;
+        let tags: Vec<String> =
+            tags_json.as_deref().and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()).unwrap_or_default();
+        Ok(crate::models::LocalModel {
+            id: r.get(0)?,
+            folder_id: r.get(1)?,
+            path: blob_path(r.get(2)?),
+            filename: r.get(3)?,
+            category: r.get(4)?,
+            file_size: r.get::<_, i64>(5)?.max(0) as u64,
+            mtime: r.get(6)?,
+            sha256: r.get(7)?,
+            autov2: r.get(8)?,
+            legacy_hash: r.get(9)?,
+            preview_path: preview.map(blob_path),
+            base_model: r.get(11)?,
+            tags,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Replaces all stored `local_model` rows for `folder_id` atomically while
+/// preserving existing row ids for unchanged paths.
+pub fn replace_folder_models(conn: &Connection, folder_id: i64, models: &[crate::models::LocalModel]) -> Result<()> {
+    all_or_nothing(conn, || {
+        let keep_paths: HashSet<Vec<u8>> = models.iter().map(|m| path_blob(&m.path).to_vec()).collect();
+        let existing: Vec<(i64, Vec<u8>)> = {
+            let mut st = conn.prepare("SELECT id, path FROM local_model WHERE folder_id = ?1")?;
+            st.query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, path) in existing {
+            if !keep_paths.contains(&path) {
+                conn.execute("DELETE FROM local_model WHERE id = ?1", [id])?;
+            }
+        }
+        let mut up = conn.prepare(
+            "INSERT INTO local_model
+                (folder_id, path, filename, category, file_size, mtime,
+                 sha256, autov2, legacy_hash, preview_path, base_model, tags_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(path) DO UPDATE SET
+                folder_id = excluded.folder_id,
+                filename = excluded.filename,
+                category = excluded.category,
+                file_size = excluded.file_size,
+                mtime = excluded.mtime,
+                sha256 = excluded.sha256,
+                autov2 = excluded.autov2,
+                legacy_hash = excluded.legacy_hash,
+                preview_path = excluded.preview_path,
+                base_model = excluded.base_model,
+                tags_json = excluded.tags_json",
+        )?;
+        for m in models {
+            let tags_json = if m.tags.is_empty() { None } else { serde_json::to_string(&m.tags).ok() };
+            let preview_blob = m.preview_path.as_deref().map(path_blob);
+            up.execute(params![
+                folder_id,
+                path_blob(&m.path),
+                m.filename,
+                m.category,
+                m.file_size as i64,
+                m.mtime,
+                m.sha256,
+                m.autov2,
+                m.legacy_hash,
+                preview_blob,
+                m.base_model,
+                tags_json,
+            ])?;
+        }
+        Ok(())
+    })
+}
+
+/// Persists a computed SHA256 + AutoV2 hash for a single local model.
+pub fn update_local_model_sha256(conn: &Connection, model_id: i64, sha256: &str, autov2: &str) -> Result<()> {
+    conn.execute("UPDATE local_model SET sha256 = ?2, autov2 = ?3 WHERE id = ?1", params![model_id, sha256, autov2])?;
+    Ok(())
+}
+
+/// Loads all cached Civitai model-version entries keyed by normalized lowercase hash.
+pub fn civitai_cache(conn: &Connection) -> Result<HashMap<String, crate::models::civitai::CivitaiInfo>> {
+    let mut st = conn.prepare(
+        "SELECT hash, model_id, version_id, model_name, version_name, model_type, base_model,
+                trained_json, preview_url, preview_video, preview_nsfw, source_host,
+                not_found, tried_red, queried_hash, synced_at
+         FROM civitai_cache",
+    )?;
+    let rows = st.query_map([], |r| {
+        let trained_json: Option<String> = r.get(7)?;
+        let trained_words: Vec<String> =
+            trained_json.as_deref().and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()).unwrap_or_default();
+        Ok((
+            r.get::<_, String>(0)?,
+            crate::models::civitai::CivitaiInfo {
+                model_id: r.get(1)?,
+                version_id: r.get(2)?,
+                model_name: r.get(3)?,
+                version_name: r.get(4)?,
+                model_type: r.get(5)?,
+                base_model: r.get(6)?,
+                trained_words,
+                preview_url: r.get(8)?,
+                preview_video: r.get::<_, i64>(9)? != 0,
+                preview_nsfw: r.get::<_, i64>(10)? != 0,
+                source_host: r.get(11)?,
+                not_found: r.get::<_, i64>(12)? != 0,
+                tried_red: r.get::<_, i64>(13)? != 0,
+                queried_hash: r.get(14)?,
+                synced_at: r.get(15)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Upserts a Civitai cache record under `hash` (and its 10-char AutoV2 prefix when longer).
+pub fn upsert_civitai_cache(conn: &Connection, hash: &str, info: &crate::models::civitai::CivitaiInfo) -> Result<()> {
+    let norm = hash.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Ok(());
+    }
+    let trained_json =
+        if info.trained_words.is_empty() { None } else { serde_json::to_string(&info.trained_words).ok() };
+    let mut keys = vec![norm.as_str()];
+    if norm.len() > 10 {
+        keys.push(&norm[..10]);
+    }
+    let mut st = conn.prepare(
+        "INSERT OR REPLACE INTO civitai_cache
+            (hash, model_id, version_id, model_name, version_name, model_type, base_model,
+             trained_json, preview_url, preview_video, preview_nsfw, source_host,
+             not_found, tried_red, queried_hash, synced_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+    )?;
+    for key in keys {
+        st.execute(params![
+            key,
+            info.model_id,
+            info.version_id,
+            info.model_name,
+            info.version_name,
+            info.model_type,
+            info.base_model,
+            trained_json,
+            info.preview_url,
+            i64::from(info.preview_video),
+            i64::from(info.preview_nsfw),
+            info.source_host,
+            i64::from(info.not_found),
+            i64::from(info.tried_red),
+            info.queried_hash,
+            info.synced_at,
+        ])?;
+    }
+    Ok(())
+}
+
+/// Aggregates model usage across `ai_meta` and ComfyUI loader node properties,
+/// excluding missing/hidden items, excluded folders, and NSFW items when
+/// `hide_nsfw` is true.
+pub fn library_model_usage_filtered(
+    conn: &Connection,
+    hide_nsfw: bool,
+    excluded: &[PathBuf],
+) -> Result<Vec<crate::models::LibraryModelUsage>> {
+    use std::cmp::Reverse;
+    let nsfw_clause = if hide_nsfw {
+        " AND NOT EXISTS (SELECT 1 FROM nsfw n WHERE n.item_id = i.id AND n.state IN (1, 2))"
+    } else {
+        ""
+    };
+    let is_excluded = |path: &Path| excluded.iter().any(|x| path.starts_with(x));
+
+    // Group key: (source, lower_name, lower_hash) -> (display_name, display_hash, distinct item ids).
+    type UsageGroup = (Option<String>, Option<String>, HashSet<i64>);
+    let mut groups: HashMap<(String, String, String), UsageGroup> = HashMap::new();
+
+    let ai_sql = format!(
+        "SELECT i.id, i.path, a.model, a.model_hash, a.tool
+         FROM ai_meta a
+         JOIN item i ON i.id = a.item_id
+         WHERE i.missing = 0
+           AND (trim(coalesce(a.model, '')) != '' OR trim(coalesce(a.model_hash, '')) != '')
+           AND NOT EXISTS (SELECT 1 FROM hidden_item h WHERE h.item_id = i.id){nsfw_clause}"
+    );
+    {
+        let mut st = conn.prepare(&ai_sql)?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                blob_path(r.get(1)?),
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, path, model, hash, tool) = row?;
+            if is_excluded(&path) {
+                continue;
+            }
+            let name = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let hash = hash.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+            if name.is_none() && hash.is_none() {
+                continue;
+            }
+            let src = if tool.is_empty() { "A1111".to_string() } else { tool };
+            let key = (
+                src,
+                name.as_deref().unwrap_or_default().to_ascii_lowercase(),
+                hash.as_deref().unwrap_or_default().to_string(),
+            );
+            let entry = groups.entry(key).or_insert_with(|| (name, hash, HashSet::new()));
+            entry.2.insert(id);
+        }
+    }
+
+    let comfy_sql = format!(
+        "SELECT DISTINCT i.id, i.path, p.value
+         FROM comfy_node n
+         JOIN comfy_node_prop p ON p.node_id = n.id
+         JOIN item i ON i.id = n.item_id
+         WHERE i.missing = 0
+           AND lower(p.name) IN ('ckpt_name', 'unet_name', 'model_name', 'lora_name')
+           AND trim(p.value) != ''
+           AND NOT EXISTS (SELECT 1 FROM hidden_item h WHERE h.item_id = i.id){nsfw_clause}"
+    );
+    {
+        let mut st = conn.prepare(&comfy_sql)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, blob_path(r.get(1)?), r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (id, path, val) = row?;
+            if is_excluded(&path) {
+                continue;
+            }
+            let name = val.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let key = ("ComfyUI".to_string(), name.to_ascii_lowercase(), String::new());
+            let entry = groups.entry(key).or_insert_with(|| (Some(name), None, HashSet::new()));
+            entry.2.insert(id);
+        }
+    }
+
+    let mut out: Vec<crate::models::LibraryModelUsage> = groups
+        .into_iter()
+        .map(|((source, _, _), (name, hash, ids))| crate::models::LibraryModelUsage {
+            name,
+            hash,
+            source,
+            image_count: ids.len(),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        Reverse(a.image_count)
+            .cmp(&Reverse(b.image_count))
+            .then_with(|| {
+                a.name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .cmp(&b.name.as_deref().unwrap_or_default().to_lowercase())
+            })
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
+    Ok(out)
 }
 
 pub fn set_excluded(conn: &Connection, path: &Path, hidden: bool) -> Result<()> {
@@ -1542,5 +2532,614 @@ mod tests {
         assert_eq!(kept.len(), crate::recent::KEPT - 1);
         assert_eq!(kept[..2], [("/100".into(), 1000), ("/201".into(), 201)]);
         assert_eq!(kept.last().unwrap().0, Path::new("/3"));
+    }
+
+    const PHASE0_TABLES: [&str; 7] =
+        ["ai_meta", "comfy_node", "comfy_node_prop", "nsfw", "tag", "item_tag", "saved_query"];
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [name], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn phase0_schema_tables_and_user_version_3_are_created() {
+        let (_d, c) = tmpdb();
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(version >= 3);
+        for table in PHASE0_TABLES {
+            assert!(table_exists(&c, table), "missing table {table}");
+        }
+    }
+
+    #[test]
+    fn migrating_v2_database_adds_phase0_tables_without_losing_data() {
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), b"x").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let id = present_items(&c).unwrap()[0].id;
+        set_rating(&c, id, 4).unwrap();
+        c.execute_batch(
+            "DROP TABLE comfy_node_prop;
+             DROP TABLE comfy_node;
+             DROP TABLE ai_meta;
+             DROP TABLE item_tag;
+             DROP TABLE tag;
+             DROP TABLE nsfw;
+             DROP TABLE saved_query;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(c);
+
+        let c = open(&d.0.join("t.db")).unwrap();
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(version >= 3);
+        for table in PHASE0_TABLES {
+            assert!(table_exists(&c, table), "missing table {table} after migrate");
+        }
+        assert_eq!(present_items(&c).unwrap()[0].id, id);
+        assert_eq!(ratings(&c).unwrap()[&id], 4);
+    }
+
+    #[test]
+    fn phase0_tables_cascade_on_delete_and_preserve_user_marks_on_edit() {
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.png");
+        std::fs::write(&file, b"v1").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let id = present_items(&c).unwrap()[0].id;
+
+        c.execute("INSERT INTO ai_meta (item_id, tool, prompt) VALUES (?1, 'A1111', 'cat')", [id]).unwrap();
+        c.execute("INSERT INTO comfy_node (item_id, node_id, name) VALUES (?1, '3', 'KSampler')", [id]).unwrap();
+        let node_id = c.last_insert_rowid();
+        c.execute("INSERT INTO comfy_node_prop (node_id, name, value) VALUES (?1, 'steps', '20')", [node_id]).unwrap();
+        c.execute("INSERT INTO nsfw (item_id, state) VALUES (?1, -1)", [id]).unwrap();
+        c.execute("INSERT INTO tag (name) VALUES ('favorite-style')", []).unwrap();
+        let tag_id = c.last_insert_rowid();
+        c.execute("INSERT INTO item_tag (item_id, tag_id) VALUES (?1, ?2)", params![id, tag_id]).unwrap();
+
+        let count = |c: &Connection, table: &str| -> i64 {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+        };
+
+        // Editing the file clears extracted metadata and nodes, keeping user marks.
+        std::fs::write(&file, b"version-2-longer").unwrap();
+        sync_source(&mut c, &src).unwrap();
+        assert_eq!(count(&c, "ai_meta"), 0);
+        assert_eq!(count(&c, "comfy_node"), 0);
+        assert_eq!(count(&c, "comfy_node_prop"), 0);
+        assert_eq!(count(&c, "nsfw"), 1);
+        assert_eq!(count(&c, "item_tag"), 1);
+
+        // Removing the source cascades item-bound rows while keeping tag definitions.
+        c.execute("INSERT INTO ai_meta (item_id, tool, prompt) VALUES (?1, 'A1111', 'dog')", [id]).unwrap();
+        c.execute("INSERT INTO comfy_node (item_id, node_id, name) VALUES (?1, '1', 'SaveImage')", [id]).unwrap();
+        let node_id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO comfy_node_prop (node_id, name, value) VALUES (?1, 'filename_prefix', 'out')",
+            [node_id],
+        )
+        .unwrap();
+        remove_source(&c, src.id).unwrap();
+        assert_eq!(count(&c, "ai_meta"), 0);
+        assert_eq!(count(&c, "comfy_node"), 0);
+        assert_eq!(count(&c, "comfy_node_prop"), 0);
+        assert_eq!(count(&c, "nsfw"), 0);
+        assert_eq!(count(&c, "item_tag"), 0);
+        assert_eq!(count(&c, "tag"), 1);
+    }
+
+    #[test]
+    fn ai_meta_and_comfy_nodes_round_trip_and_clear_preserves_user_marks() {
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.png");
+        std::fs::write(&file, b"v1").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let entry = present_items(&c).unwrap().remove(0);
+
+        let g = crate::ai_meta::Generation {
+            tool: "ComfyUI".into(),
+            prompt: "a red fox".into(),
+            negative: Some("blurry".into()),
+            settings: Some("Steps: 20".into()),
+            steps: Some(20),
+            sampler: Some("euler".into()),
+            cfg_scale: Some(7.0),
+            seed: Some(42),
+            model: Some("base.safetensors".into()),
+            workflow_json: Some(r#"{"1":{"class_type":"KSampler"}}"#.into()),
+            nodes: vec![crate::ai_meta::ComfyNode {
+                node_id: "1".into(),
+                name: "KSampler".into(),
+                properties: vec![("steps".into(), "20".into()), ("sampler_name".into(), "euler".into())],
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(get_ai_meta(&c, entry.id).unwrap(), None);
+        assert!(set_ai_meta_if_unchanged(&c, &entry, Some(&g), true).unwrap());
+        assert_eq!(get_ai_meta(&c, entry.id).unwrap(), Some(Some(g.clone())));
+
+        assert!(set_ai_meta_if_unchanged(&c, &entry, Some(&g), false).unwrap());
+        let without_wf = get_ai_meta(&c, entry.id).unwrap().unwrap().unwrap();
+        assert_eq!(without_wf.workflow_json, None);
+        assert_eq!(without_wf.nodes.len(), 1);
+
+        // User marks survive clear_all_ai_meta.
+        set_favorite(&c, entry.id, true).unwrap();
+        set_rating(&c, entry.id, 5).unwrap();
+        c.execute("INSERT INTO nsfw (item_id, state) VALUES (?1, 1)", [entry.id]).unwrap();
+        c.execute("INSERT INTO tag (name) VALUES ('keep')", []).unwrap();
+        let tag_id = c.last_insert_rowid();
+        c.execute("INSERT INTO item_tag (item_id, tag_id) VALUES (?1, ?2)", params![entry.id, tag_id]).unwrap();
+
+        clear_all_ai_meta(&c).unwrap();
+        assert_eq!(get_ai_meta(&c, entry.id).unwrap(), None);
+        assert_eq!(favorites(&c).unwrap(), vec![entry.id]);
+        assert_eq!(ratings(&c).unwrap()[&entry.id], 5);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM nsfw", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM item_tag", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+        // Scanning a file without metadata records no_metadata = 1.
+        assert!(set_ai_meta_if_unchanged(&c, &entry, None, true).unwrap());
+        assert_eq!(get_ai_meta(&c, entry.id).unwrap(), Some(None));
+    }
+
+    #[test]
+    fn nsfw_round_trip_and_auto_preserves_manual_override() {
+        use crate::nsfw::NsfwState;
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let [a, b, e] = [items[0].id, items[1].id, items[2].id];
+
+        assert!(set_auto_nsfw(&c, a, true).unwrap());
+        assert!(!set_auto_nsfw(&c, a, true).unwrap(), "already auto-flagged");
+        set_nsfw(&c, b, Some(NsfwState::ManualSfw)).unwrap();
+        assert!(!set_auto_nsfw(&c, b, true).unwrap(), "manual SFW must not be overridden");
+        set_nsfw(&c, e, Some(NsfwState::ManualNsfw)).unwrap();
+        assert!(!set_auto_nsfw(&c, e, false).unwrap(), "manual NSFW must not be cleared");
+
+        let map = nsfw(&c).unwrap();
+        assert_eq!(map.get(&a), Some(&NsfwState::AutoNsfw));
+        assert_eq!(map.get(&b), Some(&NsfwState::ManualSfw));
+        assert_eq!(map.get(&e), Some(&NsfwState::ManualNsfw));
+
+        let m = marked(&c).unwrap();
+        assert!(!m.has(&items[0]), "auto NSFW alone is not a manual mark");
+        assert!(m.has(&items[1]), "manual SFW is a user mark");
+        assert!(m.has(&items[2]), "manual NSFW is a user mark");
+
+        clear_auto_nsfw(&c).unwrap();
+        let map = nsfw(&c).unwrap();
+        assert!(!map.contains_key(&a));
+        assert_eq!(map.get(&b), Some(&NsfwState::ManualSfw));
+        assert_eq!(map.get(&e), Some(&NsfwState::ManualNsfw));
+
+        assert!(set_auto_nsfw(&c, a, true).unwrap());
+        assert!(set_auto_nsfw(&c, a, false).unwrap());
+        assert!(!nsfw(&c).unwrap().contains_key(&a));
+
+        set_nsfw(&c, e, None).unwrap();
+        assert!(!nsfw(&c).unwrap().contains_key(&e));
+    }
+
+    #[test]
+    fn stored_prompts_for_nsfw_reads_ai_meta_and_prompt_tables() {
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), b"x").unwrap();
+        std::fs::write(folder.join("b.png"), b"x").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let [a, b] = [&items[0], &items[1]];
+
+        let g =
+            crate::ai_meta::Generation { tool: "A1111".into(), prompt: "NSFW portrait".into(), ..Default::default() };
+        set_ai_meta_if_unchanged(&c, a, Some(&g), false).unwrap();
+        set_prompt_if_unchanged(&c, a, "nsfwportrait").unwrap();
+        set_prompt_if_unchanged(&c, b, "nude").unwrap();
+
+        let stored = stored_prompts_for_nsfw(&c).unwrap();
+        assert_eq!(stored.get(&a.id), Some(&(Some("NSFW portrait".into()), Some("nsfwportrait".into()))));
+        assert_eq!(stored.get(&b.id), Some(&(None, Some("nude".into()))));
+    }
+
+    #[test]
+    fn tags_and_item_tags_crud_and_cascade() {
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), b"x").unwrap();
+        std::fs::write(folder.join("b.png"), b"x").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let [a, b] = [items[0].id, items[1].id];
+
+        let t1 = ensure_tag(&c, "Fox").unwrap();
+        let t1_dup = ensure_tag(&c, "fox").unwrap();
+        assert_eq!(t1.id, t1_dup.id);
+        let t2 = ensure_tag(&c, "Snow").unwrap();
+        assert_eq!(tags(&c).unwrap().len(), 2);
+
+        add_item_tag(&c, a, t1.id).unwrap();
+        add_item_tag(&c, a, t1.id).unwrap();
+        add_item_tag(&c, a, t2.id).unwrap();
+        add_item_tag(&c, b, t2.id).unwrap();
+        assert_eq!(item_tags(&c).unwrap()[&a], vec![t1.id, t2.id]);
+        assert_eq!(item_tags(&c).unwrap()[&b], vec![t2.id]);
+        assert!(marked(&c).unwrap().has(&items[0]));
+
+        assert!(rename_tag(&c, t1.id, "snow").is_err(), "duplicate case-insensitive rename must fail");
+        rename_tag(&c, t1.id, "Vixen").unwrap();
+        assert_eq!(tags(&c).unwrap().iter().find(|t| t.id == t1.id).unwrap().name, "Vixen");
+
+        remove_item_tag(&c, a, t2.id).unwrap();
+        assert_eq!(item_tags(&c).unwrap()[&a], vec![t1.id]);
+
+        delete_tag(&c, t2.id).unwrap();
+        assert!(!item_tags(&c).unwrap().contains_key(&b));
+        assert_eq!(item_tags(&c).unwrap()[&a], vec![t1.id]);
+    }
+
+    #[test]
+    fn comfy_node_query_and_or_not_wildcards_and_autocomplete() {
+        use crate::query::{NodeCmp, NodeOp, NodeRule};
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let [a, b, e] = [&items[0], &items[1], &items[2]];
+
+        let ga = crate::ai_meta::Generation {
+            tool: "ComfyUI".into(),
+            prompt: "fox".into(),
+            nodes: vec![crate::ai_meta::ComfyNode {
+                node_id: "3".into(),
+                name: "KSampler".into(),
+                properties: vec![("steps".into(), "20".into()), ("sampler_name".into(), "euler".into())],
+            }],
+            ..Default::default()
+        };
+        let gb = crate::ai_meta::Generation {
+            tool: "ComfyUI".into(),
+            prompt: "wolf".into(),
+            nodes: vec![
+                crate::ai_meta::ComfyNode {
+                    node_id: "3".into(),
+                    name: "KSampler".into(),
+                    properties: vec![("steps".into(), "35".into()), ("sampler_name".into(), "dpmpp_2m".into())],
+                },
+                crate::ai_meta::ComfyNode {
+                    node_id: "7".into(),
+                    name: "LoraLoader".into(),
+                    properties: vec![("lora_name".into(), "style_v1.safetensors".into())],
+                },
+            ],
+            ..Default::default()
+        };
+        set_ai_meta_if_unchanged(&c, a, Some(&ga), false).unwrap();
+        set_ai_meta_if_unchanged(&c, b, Some(&gb), false).unwrap();
+        set_ai_meta_if_unchanged(&c, e, None, false).unwrap();
+
+        let all = all_item_meta(&c).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[&a.id].prompt_fold.as_ref(), "fox");
+        assert!(!all[&a.id].no_metadata);
+        assert!(all[&e.id].no_metadata);
+
+        // Simple AND match.
+        let r_ks = NodeRule {
+            active: true,
+            op: NodeOp::And,
+            node: "KSamp*".into(),
+            property: "steps".into(),
+            cmp: NodeCmp::Equals,
+            value: "35".into(),
+        };
+        assert_eq!(query_comfy_nodes(&c, std::slice::from_ref(&r_ks)).unwrap(), HashSet::from([b.id]));
+
+        // Leading NOT rule subtracts from all present items.
+        let r_not_lora = NodeRule {
+            active: true,
+            op: NodeOp::Not,
+            node: "LoraLoader".into(),
+            property: String::new(),
+            cmp: NodeCmp::Contains,
+            value: String::new(),
+        };
+        assert_eq!(query_comfy_nodes(&c, std::slice::from_ref(&r_not_lora)).unwrap(), HashSet::from([a.id, e.id]));
+
+        // AND + NOT combination.
+        let r_any_ks = NodeRule {
+            active: true,
+            op: NodeOp::And,
+            node: "KSampler".into(),
+            property: String::new(),
+            cmp: NodeCmp::Contains,
+            value: String::new(),
+        };
+        assert_eq!(query_comfy_nodes(&c, &[r_any_ks, r_not_lora]).unwrap(), HashSet::from([a.id]));
+
+        // OR + StartsWith / EndsWith.
+        let r_starts = NodeRule {
+            active: true,
+            op: NodeOp::And,
+            node: "KSampler".into(),
+            property: "sampler_name".into(),
+            cmp: NodeCmp::StartsWith,
+            value: "eul".into(),
+        };
+        let r_ends = NodeRule {
+            active: true,
+            op: NodeOp::Or,
+            node: "LoraLoader".into(),
+            property: "lora_name".into(),
+            cmp: NodeCmp::EndsWith,
+            value: ".safetensors".into(),
+        };
+        assert_eq!(query_comfy_nodes(&c, &[r_starts, r_ends]).unwrap(), HashSet::from([a.id, b.id]));
+
+        // Autocomplete helpers.
+        assert_eq!(comfy_node_names(&c, "samp", 10).unwrap(), vec!["KSampler"]);
+        assert_eq!(comfy_prop_names(&c, "KSampler", "st", 10).unwrap(), vec!["steps"]);
+        assert_eq!(comfy_prop_names(&c, "", "lora", 10).unwrap(), vec!["lora_name"]);
+    }
+
+    #[test]
+    fn saved_query_crud_upsert_rename_delete() {
+        use crate::saved_query::{SavedQueryPayload, SavedScope};
+        let (_d, c) = tmpdb();
+        let mut p1 = SavedQueryPayload {
+            search_text: "red fox".into(),
+            tags: vec!["fox".into()],
+            scope: SavedScope::Favorites,
+            ..Default::default()
+        };
+        let q1 = upsert_saved_query(&c, "Foxes", &p1.to_json(), 100, 100).unwrap();
+        assert_eq!(q1.name, "Foxes");
+        assert_eq!(q1.payload.search_text, "red fox");
+
+        // Upsert with different case updates the existing row in place.
+        p1.search_text = "blue fox".into();
+        let q1_updated = upsert_saved_query(&c, "foxes", &p1.to_json(), 200, 250).unwrap();
+        assert_eq!(q1_updated.id, q1.id);
+        assert_eq!(q1_updated.created, 100);
+        assert_eq!(q1_updated.modified, 250);
+        assert_eq!(q1_updated.payload.search_text, "blue fox");
+
+        // Corrupt JSON row is skipped gracefully.
+        c.execute(
+            "INSERT INTO saved_query (name, query_json, created, modified) VALUES ('Broken', 'not json', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let all = saved_queries(&c).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, q1.id);
+
+        rename_saved_query(&c, q1.id, "Arctic Foxes", 300).unwrap();
+        let renamed = saved_queries(&c).unwrap();
+        assert_eq!(renamed[0].name, "Arctic Foxes");
+        assert_eq!(renamed[0].modified, 300);
+
+        delete_saved_query(&c, q1.id).unwrap();
+        assert!(saved_queries(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompt_corpus_respects_source_hidden_and_hide_nsfw() {
+        use crate::nsfw::NsfwState;
+        use crate::prompts::PromptSource;
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let [a, b, e] = [&items[0], &items[1], &items[2]];
+
+        let ga = crate::ai_meta::Generation {
+            tool: "ComfyUI".into(),
+            prompt: "red fox".into(),
+            negative: Some("blurry".into()),
+            nodes: vec![crate::ai_meta::ComfyNode {
+                node_id: "1".into(),
+                name: "CLIPTextEncode".into(),
+                properties: vec![("text".into(), "fox node".into()), ("seed".into(), "99".into())],
+            }],
+            ..Default::default()
+        };
+        let gb = crate::ai_meta::Generation {
+            tool: "A1111".into(),
+            prompt: "nsfw fox".into(),
+            negative: Some("watermark".into()),
+            ..Default::default()
+        };
+        let ge = crate::ai_meta::Generation { tool: "A1111".into(), prompt: "hidden fox".into(), ..Default::default() };
+        set_ai_meta_if_unchanged(&c, a, Some(&ga), false).unwrap();
+        set_ai_meta_if_unchanged(&c, b, Some(&gb), false).unwrap();
+        set_ai_meta_if_unchanged(&c, e, Some(&ge), false).unwrap();
+        set_nsfw(&c, b.id, Some(NsfwState::ManualNsfw)).unwrap();
+        set_hidden_item(&c, e.id, true).unwrap();
+
+        let pos_all = prompt_corpus(&c, PromptSource::Positive, false).unwrap();
+        assert_eq!(pos_all.len(), 2);
+        let pos_safe = prompt_corpus(&c, PromptSource::Positive, true).unwrap();
+        assert_eq!(pos_safe, vec![(a.id, "red fox".to_string())]);
+
+        let neg_safe = prompt_corpus(&c, PromptSource::Negative, true).unwrap();
+        assert_eq!(neg_safe, vec![(a.id, "blurry".to_string())]);
+
+        let comfy = prompt_corpus(&c, PromptSource::ComfyNode, true).unwrap();
+        assert_eq!(comfy, vec![(a.id, "fox node".to_string())]);
+    }
+
+    #[test]
+    fn phase6a_model_tables_and_user_version_4() {
+        let (_d, c) = tmpdb();
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(version >= 4);
+        assert!(table_exists(&c, "model_folder"));
+        assert!(table_exists(&c, "local_model"));
+    }
+
+    #[test]
+    fn phase6b_civitai_cache_table_and_round_trip() {
+        let (_d, c) = tmpdb();
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 5);
+        assert!(table_exists(&c, "civitai_cache"));
+
+        let sha = "abcdef0123456789".repeat(4);
+        let info = crate::models::civitai::CivitaiInfo {
+            model_id: Some(123),
+            version_id: Some(456),
+            model_name: Some("FoxMix".into()),
+            version_name: Some("v2".into()),
+            model_type: Some("Checkpoint".into()),
+            base_model: Some("SDXL".into()),
+            trained_words: vec!["fox".into(), "snow".into()],
+            preview_url: Some("https://civitai.red/img.png".into()),
+            preview_video: false,
+            preview_nsfw: true,
+            source_host: "civitai.red".into(),
+            not_found: false,
+            tried_red: true,
+            queried_hash: Some(sha.clone()),
+            synced_at: 999,
+        };
+        upsert_civitai_cache(&c, &sha, &info).unwrap();
+        let map = civitai_cache(&c).unwrap();
+        assert_eq!(map.get(&sha), Some(&info));
+        assert_eq!(map.get(&sha[..10]), Some(&info));
+    }
+
+    #[test]
+    fn model_folders_local_models_and_cascade_delete() {
+        let (d, c) = tmpdb();
+        let dir = d.0.join("models");
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = add_model_folder(&c, &dir, Some("checkpoints")).unwrap();
+        assert_eq!(model_folders(&c).unwrap().len(), 1);
+
+        let m = crate::models::LocalModel {
+            id: 0,
+            folder_id: folder.id,
+            path: dir.join("base.safetensors"),
+            filename: "base".into(),
+            category: Some("checkpoints".into()),
+            file_size: 1234,
+            mtime: 5678,
+            sha256: None,
+            autov2: None,
+            legacy_hash: Some("deadbeef".into()),
+            preview_path: Some(dir.join("base.preview.png")),
+            base_model: Some("SDXL".into()),
+            tags: vec!["fox".into(), "snow".into()],
+        };
+        replace_folder_models(&c, folder.id, &[m]).unwrap();
+        let stored = local_models(&c).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].tags, vec!["fox", "snow"]);
+
+        let sha = "abcdef0123456789".repeat(4);
+        update_local_model_sha256(&c, stored[0].id, &sha, "abcdef0123").unwrap();
+        let updated = local_models(&c).unwrap();
+        assert_eq!(updated[0].autov2.as_deref(), Some("abcdef0123"));
+
+        // Removing the folder cascades local_model rows.
+        remove_model_folder(&c, folder.id).unwrap();
+        assert!(model_folders(&c).unwrap().is_empty());
+        assert!(local_models(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn library_model_usage_aggregates_a1111_and_comfy_respecting_hide_nsfw_and_excluded() {
+        use crate::nsfw::NsfwState;
+        let (d, mut c) = tmpdb();
+        let folder = d.0.join("media");
+        let excl = folder.join("skip");
+        std::fs::create_dir_all(&excl).unwrap();
+        std::fs::write(folder.join("a.png"), b"x").unwrap();
+        std::fs::write(folder.join("b.png"), b"x").unwrap();
+        std::fs::write(excl.join("c.png"), b"x").unwrap();
+        add_source(&c, &folder).unwrap();
+        let src = sources(&c).unwrap().remove(0);
+        sync_source(&mut c, &src).unwrap();
+        let items = present_items(&c).unwrap();
+        let find = |name: &str| items.iter().find(|e| e.path.ends_with(name)).unwrap();
+
+        let ga = crate::ai_meta::Generation {
+            tool: "ComfyUI".into(),
+            model: Some("anime_v1".into()),
+            model_hash: Some("1122334455".into()),
+            nodes: vec![crate::ai_meta::ComfyNode {
+                node_id: "1".into(),
+                name: "LoraLoader".into(),
+                properties: vec![("lora_name".into(), "detail.safetensors".into())],
+            }],
+            ..Default::default()
+        };
+        let gb = crate::ai_meta::Generation {
+            tool: "A1111".into(),
+            model: Some("nsfw_model".into()),
+            model_hash: Some("9988776655".into()),
+            ..Default::default()
+        };
+        let gc = crate::ai_meta::Generation {
+            tool: "A1111".into(),
+            model: Some("excluded_model".into()),
+            ..Default::default()
+        };
+        set_ai_meta_if_unchanged(&c, find("a.png"), Some(&ga), false).unwrap();
+        set_ai_meta_if_unchanged(&c, find("b.png"), Some(&gb), false).unwrap();
+        set_ai_meta_if_unchanged(&c, find("c.png"), Some(&gc), false).unwrap();
+        set_nsfw(&c, find("b.png").id, Some(NsfwState::ManualNsfw)).unwrap();
+
+        let excl_canon = crate::media::canonical_or_original(&excl);
+        let usage = library_model_usage_filtered(&c, true, &[excl_canon]).unwrap();
+        assert_eq!(usage.len(), 2);
+        assert!(usage.iter().any(|u| u.name.as_deref() == Some("anime_v1") && u.image_count == 1));
+        assert!(usage.iter().any(|u| u.name.as_deref() == Some("detail.safetensors") && u.source == "ComfyUI"));
+        assert!(!usage.iter().any(|u| u.name.as_deref() == Some("nsfw_model")));
+        assert!(!usage.iter().any(|u| u.name.as_deref() == Some("excluded_model")));
     }
 }

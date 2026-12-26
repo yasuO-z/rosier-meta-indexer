@@ -243,6 +243,8 @@ fn sync_scan(
         let mut forget_taken = tx.prepare("DELETE FROM taken WHERE item_id = ?1")?;
         let mut forget_shape = tx.prepare("DELETE FROM shape WHERE item_id = ?1")?;
         let mut forget_prompt = tx.prepare("DELETE FROM prompt WHERE item_id = ?1")?;
+        let mut forget_ai_meta = tx.prepare("DELETE FROM ai_meta WHERE item_id = ?1")?;
+        let mut forget_comfy_node = tx.prepare("DELETE FROM comfy_node WHERE item_id = ?1")?;
         let mut forget_watch = tx.prepare("DELETE FROM watch WHERE item_id = ?1")?;
         let mut forget_heat = tx.prepare("DELETE FROM heat WHERE item_id = ?1")?;
         let mut forget_loop = tx.prepare("DELETE FROM ab_loop WHERE item_id = ?1")?;
@@ -323,6 +325,8 @@ fn sync_scan(
                         forget_taken.execute([id])?;
                         forget_shape.execute([id])?;
                         forget_prompt.execute([id])?;
+                        forget_ai_meta.execute([id])?;
+                        forget_comfy_node.execute([id])?;
                         forget_watch.execute([id])?;
                         forget_heat.execute([id])?;
                         forget_loop.execute([id])?;

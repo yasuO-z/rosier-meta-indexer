@@ -119,14 +119,6 @@ jobs:
       - name: Run tests
         run: cargo test --release --locked --features vendored-turbojpeg
 
-      # The tests build gpui and its dependencies with test-only features, so
-      # the screenshot tests' build found none of its own in the cache and
-      # compiled them again (6.5 min on Windows). Built here too, on main,
-      # the saved cache holds both.
-      - name: Build what the screenshot tests run, for the cache
-        if: github.ref == 'refs/heads/main'
-        run: cargo build --release --locked --features devtools,vendored-turbojpeg
-
   # Each system has code the others do not compile.
   clippy:
     needs: changes

@@ -40,8 +40,19 @@ impl Rosier {
             self.test_recomputed += 1;
         }
         let (scope, subfolders) = (&self.scope, self.subfolders);
-        self.shown = self.lib.shown_matching(scope, subfolders, self.kind, self.sort, self.sort_dir, &self.query);
+        let vf = crate::library::ViewFilter {
+            query: &self.query,
+            filter: (!self.filter.is_empty()).then_some(&self.filter),
+            tag_ids: &self.tag_filter,
+            tag_mode: self.tag_mode,
+            node_matches: self.node_matches.as_ref(),
+        };
+        self.shown = self.lib.shown_matching_filtered(scope, subfolders, self.kind, self.sort, self.sort_dir, vf);
         self.stacks = crate::stacks::fold(&self.lib, &mut self.shown, &self.settings);
+        if !self.selected_set.is_empty() {
+            let visible: std::collections::HashSet<usize> = self.shown.iter().copied().collect();
+            self.selected_set.retain(|i| visible.contains(i));
+        }
         // One that went under another's tile, as dates taken came in.
         self.selected = self.selected.map(|i| self.stacks.tile_of(i));
         self.resize_anchor = self.resize_anchor.map(|(i, x, y)| (self.stacks.tile_of(i), x, y));
@@ -110,6 +121,8 @@ impl Rosier {
             self.month_shown = (None, None);
             self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
             self.selected = None;
+            self.selected_set.clear();
+            self.selection_anchor = None;
         }
         cx.notify();
     }
@@ -248,6 +261,12 @@ impl Rosier {
             self.ambient_for = None;
         }
         let Some(i) = self.selected else { return };
+        if self.settings.blur_nsfw && self.lib.is_nsfw(i) {
+            self.ambient_for = Some(i);
+            self.ambient_missing = false;
+            clear_image(self.ambient.take(), cx);
+            return;
+        }
         if self.ambient_for == Some(i) || self.ambient_loading || no_backdrop() {
             return;
         }
@@ -305,8 +324,8 @@ impl Rosier {
         // runner a tile written over stayed empty while rosier said it was
         // idle.
         log::info!("thumbnails: asking for {:?}", ask.iter().flat_map(|a| &a.tiles).collect::<Vec<_>>());
-        let mut jobs = self.strip_thumbs.jobs(&ask[0], &self.lib.entries);
-        jobs.extend(self.thumbs.jobs(&ask[1], &self.lib.entries));
+        let mut jobs = self.strip_thumbs.jobs_with(&ask[0], &self.lib.entries, |i| self.lib.is_nsfw(i));
+        jobs.extend(self.thumbs.jobs_with(&ask[1], &self.lib.entries, |i| self.lib.is_nsfw(i)));
         for job in &mut jobs {
             job.keep &= !self.in_private_source(&job.entry.path);
         }

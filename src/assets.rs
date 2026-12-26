@@ -110,7 +110,6 @@ icons! {
     Split2 => "split2",
     Split2v => "split2v",
     Split4 => "split4",
-    Store => "store",
     TilesLarge => "tiles-large",
     TilesSmall => "tiles-small",
     Timer => "timer",

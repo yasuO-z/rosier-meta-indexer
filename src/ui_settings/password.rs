@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Div, Entity, ObjectFit, RenderImage, SharedString, Stateful,
-    Window, div, img, prelude::*, px,
+    AnyElement, AppContext as _, ClickEvent, Context, Div, Entity, ObjectFit, RenderImage, SharedString, Window, div,
+    img, prelude::*, px,
 };
 
 use super::pages::small_button;
@@ -472,9 +472,24 @@ impl Rosier {
                 .child(input.clone())
                 .children(line.map(|line| div().px(px(2.0)).child(line)))
         });
-        let accent = |b: Stateful<Div>| {
-            b.bg(theme::accent()).text_color(gpui::white()).border_color(theme::accent()).hover(|s| s.opacity(0.9))
-        };
+        let ok = identified("password-ok")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .h(px(30.0))
+            .px_3()
+            .rounded(px(theme::RADIUS))
+            .text_size(px(13.0))
+            .bg(theme::accent())
+            .text_color(gpui::white())
+            .border_1()
+            .border_color(theme::accent())
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .child(t(d.change.button()))
+            .on_click(cx.listener(|this, _, _, cx| this.change_password(cx)));
         Some(
             modal_backdrop("password-over")
                 .rounded(px(super::R_INNER))
@@ -508,10 +523,7 @@ impl Rosier {
                                 .child(small_button("password-cancel", t("remove.cancel")).on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.close_password_dialog(cx)),
                                 ))
-                                .child(
-                                    accent(small_button("password-ok", t(d.change.button())))
-                                        .on_click(cx.listener(|this, _, _, cx| this.change_password(cx))),
-                                ),
+                                .child(ok),
                         ),
                 )
                 .into_any_element(),

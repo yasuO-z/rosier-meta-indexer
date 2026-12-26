@@ -80,8 +80,20 @@ pub struct Settings {
     pub stack_bursts: bool,
     /// The search also looks in the prompts of AI-generated pictures.
     pub search_prompts: bool,
+    /// Save raw ComfyUI / generation workflow JSON into the library database.
+    pub store_workflow: bool,
+    /// Fall back to `ffprobe` for video metadata when installed and `libmpv` yields none.
+    pub ffprobe_fallback: bool,
     /// The library's thumbnails are blurred until the file is opened.
     pub blur_thumbs: bool,
+    /// NSFW-flagged items are blurred in thumbnails and previews.
+    pub blur_nsfw: bool,
+    /// NSFW-flagged items are excluded from the library grid and counts.
+    pub hide_nsfw: bool,
+    /// Automatically flag items whose prompt matches NSFW keywords.
+    pub auto_tag_nsfw: bool,
+    /// Opt-in Civitai API sync (default OFF; only communicates when enabled and triggered).
+    pub civitai_sync: bool,
     /// How much, from 0 to 100.
     pub blur_strength: u8,
     /// Which of rosier's pictures the lock screen shows.
@@ -113,7 +125,13 @@ impl Default for Settings {
             raw_with_jpeg: true,
             stack_bursts: true,
             search_prompts: false,
+            store_workflow: true,
+            ffprobe_fallback: true,
             blur_thumbs: false,
+            blur_nsfw: true,
+            hide_nsfw: false,
+            auto_tag_nsfw: false,
+            civitai_sync: false,
             blur_strength: 50,
             background: Background::Paper,
             own_background: false,
@@ -142,14 +160,25 @@ impl Settings {
         2f32.powf(f32::from(self.magnifier.min(100)) / 50.0 - 1.0)
     }
 
+    /// How many pixels the longer side of a blurred thumbnail keeps.
+    pub fn blur_px(&self) -> u32 {
+        let [light, strong] = BLURS;
+        let at = f32::from(self.blur_strength.min(100)) / 100.0;
+        (light * (strong / light).powf(at)).round() as u32
+    }
+
     /// How many pixels the thumbnails are blurred to, or None as they are.
     ///
     /// Each step of the strength takes the same part of them away, which looks
     /// even from one end to the other.
     pub fn blur(&self) -> Option<u32> {
-        let [light, strong] = BLURS;
-        let at = f32::from(self.blur_strength.min(100)) / 100.0;
-        self.blur_thumbs.then(|| (light * (strong / light).powf(at)).round() as u32)
+        self.blur_thumbs.then(|| self.blur_px())
+    }
+
+    /// How many pixels a tile is blurred to, considering both global blur and
+    /// per-item NSFW blur.
+    pub fn blur_for(&self, is_nsfw: bool) -> Option<u32> {
+        (self.blur_thumbs || (self.blur_nsfw && is_nsfw)).then(|| self.blur_px())
     }
 }
 

@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report it privately through GitHub: on the repository's Security tab, choose "Report a vulnerability" (https://github.com/nao1215/rosier/security/advisories/new). Please do not open a public issue for it.
+Report it privately through GitHub: on the repository's Security tab, choose "Report a vulnerability" (https://github.com/yasuO-z/rosier-meta-indexer/security/advisories/new). Please do not open a public issue for it.
 
 ## Supported versions
 

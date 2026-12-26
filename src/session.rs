@@ -21,6 +21,7 @@ pub struct Session {
     /// The grid keeps pictures in shape, packed into rows.
     pub justified: bool,
     pub sidebar: bool,
+    pub inspector: bool,
     /// Light or dark as chosen in the settings; None follows the system.
     pub light: Option<bool>,
     pub sidebar_w: f32,
@@ -34,6 +35,7 @@ pub struct Session {
     /// Wide book pages are shown as their two halves.
     pub split_wide: bool,
     pub settings: Settings,
+    pub nsfw_tags: String,
     pub split: usize,
     pub split_side: bool,
     /// The player was on screen (not the library).
@@ -55,7 +57,7 @@ pub struct PaneState {
 }
 
 /// The lines of the session file that the settings window sets.
-const SETTINGS_KEYS: [&str; 22] = [
+const SETTINGS_KEYS: [&str; 29] = [
     "scheme",
     "fade",
     "crop-margins",
@@ -67,7 +69,14 @@ const SETTINGS_KEYS: [&str; 22] = [
     "raw-with-jpeg",
     "stack-bursts",
     "search-prompts",
+    "store-workflow",
+    "ffprobe-fallback",
     "blur-thumbs",
+    "blur-nsfw",
+    "hide-nsfw",
+    "auto-tag-nsfw",
+    "civitai-sync",
+    "nsfw-tags",
     "blur-strength",
     "background",
     "own-background",
@@ -157,6 +166,9 @@ impl Session {
             put("justified", "1");
         }
         put("sidebar", if self.sidebar { "1" } else { "0" });
+        if self.inspector {
+            put("inspector", "1");
+        }
         if let Some(light) = self.light {
             put("scheme", if light { "light" } else { "dark" });
         }
@@ -197,8 +209,30 @@ impl Session {
         if s.search_prompts {
             put("search-prompts", "1");
         }
+        if !s.store_workflow {
+            put("store-workflow", "0");
+        }
+        if !s.ffprobe_fallback {
+            put("ffprobe-fallback", "0");
+        }
         if s.blur_thumbs {
             put("blur-thumbs", "1");
+        }
+        if !s.blur_nsfw {
+            put("blur-nsfw", "0");
+        }
+        if s.hide_nsfw {
+            put("hide-nsfw", "1");
+        }
+        if s.auto_tag_nsfw {
+            put("auto-tag-nsfw", "1");
+        }
+        if s.civitai_sync {
+            put("civitai-sync", "1");
+        }
+        let tags = self.nsfw_tags.replace(['\n', '\r'], " ");
+        if tags != crate::nsfw::DEFAULT_TAGS {
+            put("nsfw-tags", &tags);
         }
         if s.blur_strength != usual.blur_strength {
             put("blur-strength", &s.blur_strength.to_string());
@@ -308,6 +342,7 @@ impl Session {
                 ("tile", v) => s.tile_size = v.parse().unwrap_or(s.tile_size),
                 ("justified", v) => s.justified = v == "1",
                 ("sidebar", v) => s.sidebar = v == "1",
+                ("inspector", v) => s.inspector = v == "1",
                 ("scheme", "light") => s.light = Some(true),
                 ("scheme", "dark") => s.light = Some(false),
                 ("sidebar-width", v) => s.sidebar_w = v.parse().unwrap_or(s.sidebar_w),
@@ -327,7 +362,14 @@ impl Session {
                 ("raw-with-jpeg", v) => s.settings.raw_with_jpeg = v != "0",
                 ("stack-bursts", v) => s.settings.stack_bursts = v != "0",
                 ("search-prompts", v) => s.settings.search_prompts = v == "1",
+                ("store-workflow", v) => s.settings.store_workflow = v != "0",
+                ("ffprobe-fallback", v) => s.settings.ffprobe_fallback = v != "0",
                 ("blur-thumbs", v) => s.settings.blur_thumbs = v == "1",
+                ("blur-nsfw", v) => s.settings.blur_nsfw = v != "0",
+                ("hide-nsfw", v) => s.settings.hide_nsfw = v == "1",
+                ("auto-tag-nsfw", v) => s.settings.auto_tag_nsfw = v == "1",
+                ("civitai-sync", v) => s.settings.civitai_sync = v == "1",
+                ("nsfw-tags", v) => s.nsfw_tags = v.to_string(),
                 ("blur-strength", v) => {
                     if let Some(strength) = v.parse().ok().filter(|&n| n <= 100) {
                         s.settings.blur_strength = strength;
@@ -464,6 +506,7 @@ mod tests {
             tile_size: 180.0,
             justified: false,
             sidebar: true,
+            inspector: false,
             light: None,
             sidebar_w: 240.0,
             fade: true,
@@ -472,6 +515,7 @@ mod tests {
             crop_margins: false,
             split_wide: false,
             settings: Settings::default(),
+            nsfw_tags: crate::nsfw::DEFAULT_TAGS.to_string(),
             split: 1,
             split_side: false,
             in_player: false,
@@ -522,6 +566,7 @@ mod tests {
             tile_size: 240.0,
             justified: true,
             sidebar: false,
+            inspector: true,
             light: Some(true),
             sidebar_w: 320.0,
             fade: false,
@@ -539,7 +584,13 @@ mod tests {
                 raw_with_jpeg: false,
                 stack_bursts: false,
                 search_prompts: true,
+                store_workflow: false,
+                ffprobe_fallback: false,
                 blur_thumbs: true,
+                blur_nsfw: false,
+                hide_nsfw: true,
+                auto_tag_nsfw: true,
+                civitai_sync: true,
                 blur_strength: 80,
                 own_background: true,
                 magnifier: 90,
@@ -548,6 +599,7 @@ mod tests {
                 background: Background::Mist,
                 first_book: FirstBook { rtl: false, view: FirstView::Vertical },
             },
+            nsfw_tags: "custom, tag".to_string(),
             split: 2,
             split_side: true,
             in_player: true,
@@ -573,6 +625,8 @@ mod tests {
             ],
         };
         assert_eq!(Session::parse(&s.to_text(), base()), s);
+        let empty = Session { nsfw_tags: String::new(), ..base() };
+        assert_eq!(Session::parse(&empty.to_text(), base()).nsfw_tags, "");
     }
 
     /// A session from before the settings window has none of its lines, and
@@ -601,7 +655,13 @@ mod tests {
             raw_with_jpeg: false,
             stack_bursts: false,
             search_prompts: true,
+            store_workflow: false,
+            ffprobe_fallback: false,
             blur_thumbs: true,
+            blur_nsfw: false,
+            hide_nsfw: true,
+            auto_tag_nsfw: true,
+            civitai_sync: true,
             blur_strength: 80,
             own_background: true,
             magnifier: 90,
@@ -617,6 +677,7 @@ mod tests {
             crop_margins: true,
             split_wide: true,
             settings,
+            nsfw_tags: "explicit, custom".to_string(),
             panes: vec![Some(PaneState::new(PaneSource::Folder("/secret".into())))],
             ..base()
         };
@@ -624,6 +685,7 @@ mod tests {
         assert!(!text.contains("secret") && !text.contains("dark"), "{text}");
         let kept = Session::parse(&text, base());
         assert_eq!((kept.settings, kept.light, kept.fade), (settings, Some(true), false));
+        assert_eq!(kept.nsfw_tags, "explicit, custom");
         assert!(kept.crop_margins && kept.split_wide);
         let pane = kept.panes[0].as_ref().unwrap();
         assert_eq!((&pane.source, pane.preferences.interval.as_secs()), (&PaneSource::Folder("/seen".into()), 7));

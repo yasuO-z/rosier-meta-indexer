@@ -6,9 +6,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
+Forked from [nao1215/rosier](https://github.com/nao1215/rosier) `v0.22.0` as `rosier-meta-indexer`.
+
+### Added
+
+- Structured AI generation metadata parsing (A1111/Forge/SD.Next, ComfyUI API & UI workflows including Animated WebP, NovelAI + Stealth PNG, InvokeAI, Fooocus, SwarmUI, EasyDiffusion, and video container metadata via `libmpv` with optional `ffprobe` fallback) and full metadata rebuild.
+- Collapsible right-side metadata inspector panel in the library browser with quick actions, prompt copy, tag input, and ComfyUI node inspection.
+- Structured prompt search syntax (`steps:`, `cfg:`, `sampler:`, `seed:`, `model:`, `model_hash:`, `size:`, `rating:`, `favorite:`, `nsfw:`, `nometa:`, `date:`, `path:`, `folder:`, `tag:`, field exclusions `-field:`, OR `|`, ranges, wildcards), detailed filter dialog with ComfyUI node rules (`AND`/`OR`/`NOT` + autocomplete), and prompt frequency/similarity browser.
+- Custom tags with sidebar AND/OR filtering, quick tagging, and multi-select batch operations.
+- Saved queries persisted in SQLite and accessible from the sidebar.
+- NSFW management: manual/auto keyword tagging, per-item NSFW blur (across tiles, ambient wash, filmstrip, recent folders, and viewer), and global Hide NSFW filtering.
+- Local model management dialog: folder management with collapsible folder drawer, ComfyUI `extra_model_paths.yaml` import with per-folder checkbox selection, streaming SHA256/AutoV2 hashing, `model:` hash resolution, library usage aggregation, and opt-in Civitai sync (`civitai.com` with `civitai.red` fallback and image/video still thumbnails).
+- Interactive scrollbars on the main screen's left/right panes and inside the Models management dialog.
+
 ### Changed
 
-- The website is now https://rosierviewer.com/, in English and Japanese.
+- Removed the upstream Support/Sponsors settings page and Microsoft Store references, updated repository URLs and privacy policy for `yasuO-z/rosier-meta-indexer`, and regenerated bundled third-party licenses.
 
 ## [0.22.0] - 2026-12-26
 

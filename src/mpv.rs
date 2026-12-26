@@ -994,6 +994,12 @@ pub fn probe_duration(path: &std::path::Path) -> Result<f64> {
     helper::probe_duration(path)
 }
 
+/// Container metadata tags of the video at `path`, read via libmpv's
+/// `metadata/list/*` properties without additional FFI bindings.
+pub fn probe_metadata(path: &std::path::Path) -> Result<Vec<(String, String)>> {
+    helper::probe_metadata(path)
+}
+
 fn probe_duration_inner(kept: &mut Kept, path: &std::path::Path) -> Result<f64> {
     let p = kept.take(&[])?;
     p.load_file(path)?;
@@ -1008,6 +1014,35 @@ fn probe_duration_inner(kept: &mut Kept, path: &std::path::Path) -> Result<f64> 
         }
     }
     bail!("timed out reading the duration")
+}
+
+fn probe_metadata_inner(kept: &mut Kept, path: &std::path::Path) -> Result<Vec<(String, String)>> {
+    let p = kept.take(&[])?;
+    p.load_file(path)?;
+    let deadline = Instant::now() + PROBE_WAIT;
+    while Instant::now() < deadline {
+        let ready = p.get_f64("duration").is_some_and(|d| d > 0.0);
+        let ev = if ready { Event::Restarted } else { p.wait_event(Duration::from_millis(50)) };
+        match ev {
+            Event::Restarted => {
+                let count = p.get_i64("metadata/list/count").unwrap_or(0).clamp(0, 512);
+                let mut tags = Vec::new();
+                for k in 0..count {
+                    if let (Some(key), Some(val)) = (
+                        p.get_string(&format!("metadata/list/{k}/key")),
+                        p.get_string(&format!("metadata/list/{k}/value")),
+                    ) {
+                        tags.push((key, val));
+                    }
+                }
+                kept.put_back(p);
+                return Ok(tags);
+            }
+            Event::Ended | Event::Failed | Event::Shutdown => bail!("mpv could not open the file"),
+            _ => {}
+        }
+    }
+    bail!("timed out reading metadata")
 }
 
 /// The audio outputs mpv may try when its own order could hang, as lists to try

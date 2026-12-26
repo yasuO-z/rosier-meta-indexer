@@ -44,8 +44,10 @@ pub struct ThumbCache<T> {
     /// Whether new thumbnails go to the disk cache, which they do not in
     /// private mode.
     pub keep: bool,
-    /// What they are blurred to, if they are (see `set_blur`).
+    /// What they are blurred to, if they are (see `set_blur_mode`).
     blur: Option<u32>,
+    /// What NSFW-flagged tiles are blurred to when `blur` is `None`.
+    blur_nsfw: Option<u32>,
     images: HashMap<usize, T>,
     /// Insertion order, oldest first, for eviction.
     order: VecDeque<usize>,
@@ -75,6 +77,7 @@ impl<T> ThumbCache<T> {
         ThumbCache {
             keep: true,
             blur: None,
+            blur_nsfw: None,
             images: HashMap::new(),
             order: VecDeque::new(),
             failed: HashSet::new(),
@@ -159,18 +162,65 @@ impl<T> ThumbCache<T> {
         self.images.drain().map(|(_, t)| t).collect()
     }
 
-    /// Shows them blurred to `blur` from now on, or as they are. Returns those
-    /// let go.
-    ///
-    /// With the blur turned on none of the sharp ones may stay on screen. From
-    /// one strength to another they stay until the new ones come.
-    pub fn set_blur(&mut self, blur: Option<u32>) -> Vec<T> {
-        let before = std::mem::replace(&mut self.blur, blur);
-        match (before, blur) {
-            _ if before == blur => Vec::new(),
-            (Some(_), Some(_)) => self.make_anew(),
-            _ => self.clear(),
+    /// Updates global and per-NSFW blur settings. Sharp thumbnails are dropped
+    /// immediately when transitioning into blur so unblurred images never linger
+    /// on screen; blur-to-blur strength changes keep visible thumbnails until
+    /// replaced.
+    pub fn set_blur_mode(
+        &mut self,
+        blur_all: Option<u32>,
+        blur_nsfw: Option<u32>,
+        is_nsfw: impl Fn(usize) -> bool,
+    ) -> Vec<T> {
+        let old_all = std::mem::replace(&mut self.blur, blur_all);
+        let old_nsfw = std::mem::replace(&mut self.blur_nsfw, blur_nsfw);
+        if (old_all, old_nsfw) == (blur_all, blur_nsfw) {
+            return Vec::new();
         }
+        self.epoch += 1;
+        let mut gone = Vec::new();
+        let mut drop_ids = Vec::new();
+        for &i in self.images.keys() {
+            let nsfw = is_nsfw(i);
+            let was = old_all.or_else(|| nsfw.then_some(old_nsfw).flatten());
+            let now = blur_all.or_else(|| nsfw.then_some(blur_nsfw).flatten());
+            match (was, now) {
+                _ if was == now => {}
+                (Some(_), Some(_)) if self.visible.contains(&i) => {
+                    self.stale.insert(i);
+                }
+                _ => drop_ids.push(i),
+            }
+        }
+        for i in drop_ids {
+            if let Some(t) = self.images.remove(&i) {
+                gone.push(t);
+            }
+            self.stale.remove(&i);
+            self.order.retain(|&k| k != i);
+        }
+        self.failed.clear();
+        self.wanted.clear();
+        gone
+    }
+
+    /// Drops cached thumbnails for specific tile indices (e.g. after toggling NSFW).
+    pub fn invalidate(&mut self, tiles: &[usize]) -> Vec<T> {
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        let drop_set: HashSet<usize> = tiles.iter().copied().collect();
+        let mut gone = Vec::new();
+        for &i in &drop_set {
+            if let Some(t) = self.images.remove(&i) {
+                gone.push(t);
+            }
+            self.stale.remove(&i);
+            self.failed.remove(&i);
+        }
+        self.order.retain(|i| !drop_set.contains(i));
+        self.epoch += 1;
+        gone
     }
 
     /// Moves thumbnails to new entry indices after the file list changed.
@@ -233,13 +283,21 @@ impl<T> ThumbCache<T> {
     }
 
     /// The work for `ask`, nearest first.
+    #[cfg(test)]
     pub fn jobs(&mut self, ask: &Ask, entries: &[Entry]) -> Vec<Job> {
+        self.jobs_with(ask, entries, |_| false)
+    }
+
+    /// The work for `ask`, nearest first, blurring NSFW tiles when `blur_nsfw`
+    /// is enabled.
+    pub fn jobs_with(&mut self, ask: &Ask, entries: &[Entry], is_nsfw: impl Fn(usize) -> bool) -> Vec<Job> {
         let jobs: Vec<Job> = ask
             .tiles
             .iter()
             .filter_map(|&i| {
                 let entry = entries.get(i)?.clone();
-                Some(Job { i, entry, side: ask.side, epoch: ask.epoch, keep: self.keep, blur: self.blur })
+                let blur = self.blur.or_else(|| is_nsfw(i).then_some(self.blur_nsfw).flatten());
+                Some(Job { i, entry, side: ask.side, epoch: ask.epoch, keep: self.keep, blur })
             })
             .collect();
         self.pending = jobs.len();
@@ -560,5 +618,45 @@ mod tests {
         let after = c.ask();
         assert_eq!(after.tiles, vec![b], "still wanted");
         assert_ne!(after, before, "so the workers are asked again");
+    }
+
+    #[test]
+    fn per_tile_nsfw_blur_and_invalidation() {
+        let mut c: ThumbCache<u32> = ThumbCache::new();
+        let e = entries(3);
+        let is_nsfw = |i: usize| i == 1;
+        c.set_blur_mode(None, Some(48), is_nsfw);
+        for i in 0..3 {
+            c.saw(i);
+        }
+        let jobs = c.jobs_with(&c.ask(), &e, is_nsfw);
+        assert_eq!(jobs.iter().map(|j| (j.i, j.blur)).collect::<Vec<_>>(), vec![(0, None), (1, Some(48)), (2, None)]);
+        for j in jobs {
+            c.finish(j.i, j.side, j.epoch, Some(j.i as u32 + 10));
+        }
+
+        // Changing NSFW blur strength keeps SFW tiles and marks visible NSFW tile stale.
+        c.begin_frame();
+        for i in 0..3 {
+            c.saw(i);
+        }
+        let dropped = c.set_blur_mode(None, Some(96), is_nsfw);
+        assert!(dropped.is_empty());
+        assert_eq!(c.get(0), Some(&10));
+        assert_eq!(c.get(1), Some(&11));
+        assert!(c.needs(1) && !c.needs(0));
+
+        // Turning NSFW blur off drops the blurred NSFW tile while keeping SFW tiles.
+        let dropped = c.set_blur_mode(None, None, is_nsfw);
+        assert_eq!(dropped, vec![11]);
+        assert_eq!(c.get(0), Some(&10));
+        assert_eq!(c.get(1), None);
+        assert_eq!(c.get(2), Some(&12));
+
+        // Explicit invalidation drops only requested tiles.
+        let dropped = c.invalidate(&[2]);
+        assert_eq!(dropped, vec![12]);
+        assert_eq!(c.get(0), Some(&10));
+        assert_eq!(c.get(2), None);
     }
 }

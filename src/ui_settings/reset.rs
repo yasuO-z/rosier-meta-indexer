@@ -10,7 +10,7 @@ use crate::i18n::{self, t};
 use crate::prefs::Settings;
 
 /// All that a page can put back.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) struct Kept {
     /// None follows the system, as the next does.
     language: Option<usize>,
@@ -18,6 +18,7 @@ pub(crate) struct Kept {
     crop_margins: bool,
     split_wide: bool,
     settings: Settings,
+    nsfw_tags: String,
 }
 
 impl Kept {
@@ -27,9 +28,9 @@ impl Kept {
     /// The search has one switch, which deletes the prompts read. A password, a
     /// picture for the lock screen and private mode are no settings to lose
     /// with the others.
-    fn as_it_comes(self, page: Page) -> Option<Kept> {
+    fn as_it_comes(&self, page: Page) -> Option<Kept> {
         let usual = Settings::default();
-        let mut new = self;
+        let mut new = self.clone();
         let s = &mut new.settings;
         match page {
             Page::General => {
@@ -53,9 +54,12 @@ impl Kept {
             }
             Page::Privacy => {
                 (s.blur_thumbs, s.blur_strength) = (usual.blur_thumbs, usual.blur_strength);
+                (s.blur_nsfw, s.hide_nsfw, s.auto_tag_nsfw) = (usual.blur_nsfw, usual.hide_nsfw, usual.auto_tag_nsfw);
+                s.civitai_sync = usual.civitai_sync;
                 (s.background, s.own_background) = (usual.background, usual.own_background);
+                new.nsfw_tags = crate::nsfw::DEFAULT_TAGS.to_string();
             }
-            Page::Search | Page::Support | Page::About => return None,
+            Page::Search | Page::About => return None,
         }
         Some(new)
     }
@@ -69,6 +73,7 @@ impl Rosier {
             crop_margins: self.crop_margins,
             split_wide: self.split_wide,
             settings: self.settings,
+            nsfw_tags: self.nsfw_tags.clone(),
         }
     }
 
@@ -88,13 +93,26 @@ impl Rosier {
             self.toggle_split_wide(cx);
         }
         self.settings = to.settings;
+        self.nsfw_tags = to.nsfw_tags;
+        if let Some(window) = &self.settings_window {
+            let tags = self.nsfw_tags.clone();
+            window.nsfw_tags.update(cx, |input, cx| {
+                input.set_initial(&tags);
+                cx.notify();
+            });
+        }
         let stacks = |s: &Settings| (s.raw_with_jpeg, s.stack_bursts);
         if stacks(&now.settings) != stacks(&to.settings) {
+            self.reshow();
+        }
+        if now.settings.hide_nsfw != to.settings.hide_nsfw {
+            self.lib.set_hide_nsfw(to.settings.hide_nsfw);
             self.reshow();
         }
         if now.settings.first_book != to.settings.first_book {
             self.set_first_book(to.settings.first_book, cx);
         }
+        self.ambient_for = None;
         self.hover_tile(None, (0, 0), cx);
         cx.notify();
     }
@@ -105,15 +123,15 @@ impl Rosier {
         let window = self.settings_window.as_ref()?;
         let now = self.kept();
         let new = now.as_it_comes(window.page)?;
-        let (label, to, undo) = match window.undo {
+        let (label, to, undo) = match &window.undo {
             _ if new != now => (t("settings.reset"), new, Some(now)),
-            Some(before) => (t("settings.undo"), before, None),
+            Some(before) => (t("settings.undo"), before.clone(), None),
             None => return None,
         };
         Some(small_button("settings-reset", label).flex_none().on_click(cx.listener(move |this, _, _, cx| {
-            this.put_back(to, cx);
+            this.put_back(to.clone(), cx);
             if let Some(window) = &mut this.settings_window {
-                window.undo = undo;
+                window.undo = undo.clone();
             }
         })))
     }

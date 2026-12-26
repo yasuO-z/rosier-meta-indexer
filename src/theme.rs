@@ -131,10 +131,6 @@ pub fn switch_off() -> Rgba {
 pub fn switch_knob() -> Rgba {
     pick(rgb(0xc9c9ce), rgb(0xffffff))
 }
-/// The ring around a person's picture.
-pub fn photo_rim() -> Rgba {
-    pick(rgba(0xffffff30), rgba(0x00000024))
-}
 /// The title bar over the library's backdrop. It is the stage on dark, frosted
 /// glass on light.
 pub fn titlebar_glass() -> Rgba {
@@ -296,6 +292,8 @@ pub const SIDEBAR_MIN: f32 = 200.0;
 
 /// The info panel's width in a pane wide enough for it.
 pub const INFO_W: f32 = 260.0;
+/// Default width of the library right-side inspector panel.
+pub const INSPECTOR_W: f32 = 280.0;
 pub const SIDEBAR_MAX: f32 = 520.0;
 /// A sidebar dragged narrower than this (past `SIDEBAR_MIN`) closes when let
 /// go.
@@ -308,6 +306,13 @@ pub const GRID_MIN_W: f32 = 240.0;
 /// what the grid needs in a narrow window, but never under the default width.
 pub fn sidebar_fit(set: f32, window_w: f32) -> f32 {
     set.min((window_w - 3.0 * GUTTER - GRID_MIN_W).max(SIDEBAR_W))
+}
+
+/// The inspector's width in a window `window_w` wide alongside a sidebar of
+/// `side_w` (including its gutter, or 0 when hidden). Keeps `GRID_MIN_W` for
+/// the grid on narrow windows.
+pub fn inspector_fit(window_w: f32, side_w: f32) -> f32 {
+    INSPECTOR_W.min((window_w - side_w - 3.0 * GUTTER - GRID_MIN_W).max(180.0))
 }
 /// Indent of the sidebar's folder rows right under a source, and the step
 /// each level deeper adds (8 px, as in VS Code's Explorer).

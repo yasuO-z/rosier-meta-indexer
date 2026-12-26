@@ -11,7 +11,6 @@ mod moving;
 mod pages;
 mod password;
 mod reset;
-mod support;
 
 use crate::app::{Rosier, Screen};
 use crate::assets::Icon;
@@ -23,8 +22,6 @@ use crate::ui_scrollbar::Bar;
 pub(crate) use pages::BLUR_SLIDER;
 #[cfg(test)]
 pub(crate) use password::Change;
-#[cfg(test)]
-pub(crate) use support::STORE_REVIEW_URL;
 
 /// The window's size, less where rosier's own window is smaller.
 const WIDTH: f32 = 760.0;
@@ -48,21 +45,12 @@ pub(crate) enum Page {
     Library,
     Search,
     Privacy,
-    Support,
     About,
 }
 
 impl Page {
-    pub(crate) const ALL: [Page; 8] = [
-        Page::General,
-        Page::Viewer,
-        Page::Books,
-        Page::Library,
-        Page::Search,
-        Page::Privacy,
-        Page::Support,
-        Page::About,
-    ];
+    pub(crate) const ALL: [Page; 7] =
+        [Page::General, Page::Viewer, Page::Books, Page::Library, Page::Search, Page::Privacy, Page::About];
 
     fn name(self) -> &'static str {
         t(match self {
@@ -72,7 +60,6 @@ impl Page {
             Page::Library => "side.library",
             Page::Search => "settings.search",
             Page::Privacy => "settings.privacy",
-            Page::Support => "settings.support",
             Page::About => "settings.about",
         })
     }
@@ -86,7 +73,6 @@ impl Page {
             Page::Library => (Icon::Grid, [0x3ecf8e, 0x159a83]),
             Page::Search => (Icon::Search, [0x5aa9ff, 0x2f74e6]),
             Page::Privacy => (Icon::EyeOff, [0x9a7bff, 0x6a4df0]),
-            Page::Support => (Icon::Heart, [0xff7fa8, 0xe0356f]),
             Page::About => (Icon::Info, [0x58b7c4, 0x2c6f7f]),
         }
     }
@@ -98,7 +84,6 @@ pub(crate) struct SettingsWindow {
     scroll: ScrollHandle,
     /// The list of languages is open.
     pub(crate) languages: bool,
-    pub(crate) support: support::Support,
     /// The drawings that move, while the page with them is open.
     pub(crate) moving: Option<moving::Moving>,
     /// The licenses, while they are open from the About page.
@@ -106,6 +91,10 @@ pub(crate) struct SettingsWindow {
     /// The privacy policy is open from the About page.
     pub(crate) policy: bool,
     pub(crate) lock: password::LockPage,
+    /// Input box for comma-separated NSFW auto-detection keywords.
+    pub(crate) nsfw_tags: gpui::Entity<crate::search::SearchInput>,
+    /// Input box for optional Civitai API key (never logged).
+    pub(crate) civitai_key: gpui::Entity<crate::search::SearchInput>,
     /// The two pictures the drawings on the Viewer page are made of.
     samples: Vec<std::sync::Arc<gpui::RenderImage>>,
     /// The first of them soft, as a small one is when it is enlarged.
@@ -122,7 +111,10 @@ pub(crate) struct SettingsWindow {
 pub(crate) struct Shown(Page, bool, bool, Option<bool>, bool);
 
 impl SettingsWindow {
-    fn new() -> Self {
+    fn new(
+        nsfw_tags: gpui::Entity<crate::search::SearchInput>,
+        civitai_key: gpui::Entity<crate::search::SearchInput>,
+    ) -> Self {
         Self {
             page: Page::General,
             soft: pages::soft_sample().and_then(crate::render_images::to_render_image),
@@ -134,11 +126,12 @@ impl SettingsWindow {
                 .collect(),
             scroll: ScrollHandle::new(),
             languages: false,
-            support: support::Support::new(),
             moving: None,
             licenses: None,
             policy: false,
             lock: Default::default(),
+            nsfw_tags,
+            civitai_key,
         }
     }
 
@@ -156,7 +149,7 @@ impl SettingsWindow {
     /// tests.
     #[cfg(feature = "devtools")]
     pub(crate) fn loading(&self) -> bool {
-        self.support.loading || self.lock.loading || self.licenses.as_ref().is_some_and(|l| l.all.is_none())
+        self.lock.loading || self.licenses.as_ref().is_some_and(|l| l.all.is_none())
     }
 }
 
@@ -170,12 +163,52 @@ impl Rosier {
         self.close_menus();
         self.close_loupe(cx);
         self.show_help = false;
-        self.settings_window = Some(SettingsWindow::new());
+        let back = self.focus.clone();
+        let initial_tags = self.nsfw_tags.clone();
+        let nsfw_tags = cx.new(|cx| {
+            let mut input =
+                crate::search::SearchInput::new(t("settings.nsfw-tags-placeholder").into(), back, cx).in_dialog();
+            input.set_initial(&initial_tags);
+            input
+        });
+        cx.subscribe(&nsfw_tags, |this, input, ev, cx| match ev {
+            crate::search::SearchEvent::Changed => {
+                this.nsfw_tags = input.read(cx).text();
+            }
+            crate::search::SearchEvent::Confirm | crate::search::SearchEvent::Leave => {
+                this.keys_back = true;
+                cx.notify();
+            }
+            crate::search::SearchEvent::Enter => {}
+        })
+        .detach();
+        let initial_key = crate::models::civitai::read_api_key(&self.db_path);
+        let back_key = self.focus.clone();
+        let civitai_key = cx.new(|cx| {
+            let mut input =
+                crate::search::SearchInput::new(t("settings.civitai-key-placeholder").into(), back_key, cx).in_dialog();
+            input.set_initial(&initial_key);
+            input
+        });
+        cx.subscribe(&civitai_key, |this, input, ev, cx| match ev {
+            crate::search::SearchEvent::Changed => {
+                if !this.private {
+                    let key = input.read(cx).text();
+                    crate::models::civitai::write_api_key(&this.db_path, &key);
+                }
+            }
+            crate::search::SearchEvent::Confirm | crate::search::SearchEvent::Leave => {
+                this.keys_back = true;
+                cx.notify();
+            }
+            crate::search::SearchEvent::Enter => {}
+        })
+        .detach();
+        self.settings_window = Some(SettingsWindow::new(nsfw_tags, civitai_key));
         cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.leave_support(cx);
         self.leave_lock_page(cx);
         // The search box of the licenses may have had the keys.
         if let Some(window) = self.settings_window.take() {
@@ -188,7 +221,6 @@ impl Rosier {
     }
 
     pub(crate) fn show_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.leave_support(cx);
         self.leave_lock_page(cx);
         let Some(window) = &mut self.settings_window else { return };
         self.keys_back = true;
@@ -199,14 +231,10 @@ impl Rosier {
         window.undo = None;
         window.moving = matches!(page, Page::Library | Page::Viewer).then(|| moving::Moving::start(cx));
         window.scroll.set_offset(gpui::Point::default());
-        match page {
-            Page::Support => self.load_support(cx),
-            Page::Privacy => {
-                self.password = crate::lock::read_again(&self.db_path, self.password.take());
-                self.load_lock_previews(cx);
-                self.check_lock_picture(cx);
-            }
-            _ => {}
+        if page == Page::Privacy {
+            self.password = crate::lock::read_again(&self.db_path, self.password.take());
+            self.load_lock_previews(cx);
+            self.check_lock_picture(cx);
         }
         cx.notify();
     }
@@ -236,6 +264,11 @@ impl Rosier {
         let key = ev.keystroke.key.as_str();
         let Some(settings) = &self.settings_window else { return };
         let scroll = crate::ui::key_scroll(key, settings.view_height());
+        if settings.page == Page::Privacy
+            && (settings.nsfw_tags.read(cx).is_focused(window) || settings.civitai_key.read(cx).is_focused(window))
+        {
+            return;
+        }
         if let Some(licenses) = &settings.licenses {
             let search = licenses.search.clone();
             // The box has its own keys, all but the page keys.
@@ -283,7 +316,6 @@ impl Rosier {
         let content = match (page, &settings.licenses) {
             (Page::About, Some(_)) => self.render_licenses(cx),
             (Page::About, None) if settings.policy => self.render_policy(cx),
-            (Page::Support, _) => self.render_support(content_w, cx),
             _ => {
                 let body = match page {
                     Page::General => self.general_page(cx),
@@ -433,13 +465,7 @@ impl Rosier {
     fn settings_scrolled(&self, body: Div, cx: &mut Context<Self>) -> Div {
         let area = self.settings_scroll().px(px(PAD)).pb(px(PAD)).child(body);
         let bar = self.settings_window.as_ref().map(|window| {
-            let (at, to) = (window.scroll.clone(), window.scroll.clone());
-            let measure = move || {
-                let seen = f32::from(at.bounds().size.height);
-                (seen, seen + f32::from(at.max_offset().y), -f32::from(at.offset().y))
-            };
-            let scroll_to = move |top: f32| to.set_offset(gpui::point(px(0.0), px(-top)));
-            self.scrollbar_for(Bar::Settings, measure, cx, scroll_to).top_0().bottom(px(8.0)).right(px(5.0))
+            self.scroll_scrollbar(Bar::Settings, &window.scroll, cx).top_0().bottom(px(8.0)).right(px(5.0))
         });
         div().relative().flex_1().min_h_0().flex().flex_col().child(area).children(bar)
     }

@@ -12,7 +12,7 @@ use crate::db;
 pub const COMMANDS: &[&str] = &["add", "remove", "list", "scan", "info", "install-desktop"];
 pub const USAGE: &str = "\
 Usage:
-  rosier [PATH...]                   open the viewer
+  rosier [--debug] [PATH...]         open the viewer (--debug logs timings to stderr)
   rosier add PATH...                 add folders to the library (no scan)
   rosier remove [--dry-run] PATH...  take folders out of the library (files stay)
   rosier list [--json]               folders in the library, with file counts
@@ -670,6 +670,9 @@ mod tests {
         assert_eq!(parse_args(args(&["--version"])).unwrap(), MainCommand::Version);
         assert_eq!(parse_args(args(&["-V"])).unwrap(), MainCommand::Version);
         assert_eq!(parse_args(args(&["--help"])).unwrap(), MainCommand::Help(None));
+        assert_eq!(parse_args(args(&["--debug"])).unwrap(), MainCommand::Open(vec![]));
+        assert_eq!(parse_args(args(&["--debug", "--", "--debug"])).unwrap(), MainCommand::Open(vec!["--debug".into()]));
+        assert_eq!(parse_args(args(&["--", "--debug"])).unwrap(), MainCommand::Open(vec!["--debug".into()]));
         assert_eq!(parse_args(args(&["--", "-photo"])).unwrap(), MainCommand::Open(vec!["-photo".into()]));
         for invalid in [
             vec!["add"],

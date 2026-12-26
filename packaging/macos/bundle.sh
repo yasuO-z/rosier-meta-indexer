@@ -31,10 +31,10 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 if [ "$build" = 1 ]; then
   cargo build --release "$@"
 fi
-app=target/release/Rosier.app
+app="target/release/Rosier Meta Indexer.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/rosier "$app/Contents/MacOS/rosier"
+cp target/release/rosier-meta-indexer "$app/Contents/MacOS/rosier-meta-indexer"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 # Third-party licenses: the Rust crates (packaging/third-party-licenses.sh

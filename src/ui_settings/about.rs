@@ -19,9 +19,10 @@ use crate::search::{SearchEvent, SearchInput};
 use crate::theme;
 use crate::ui::{icon, identified};
 
-pub(super) const REPO_URL: &str = "https://github.com/nao1215/rosier";
-/// The copyright line, as in LICENSE.
+const REPO_URL: &str = "https://github.com/yasuO-z/rosier-meta-indexer";
+/// The copyright lines, as in LICENSE.
 const COPYRIGHT: &str = "© 2026 Naohiro CHIKAMATSU";
+const FORK_COPYRIGHT: &str = "© 2026 yasuO-z";
 const LIBRARY_H: f32 = 42.0;
 /// Rows this far past the edge are laid out, so they are there as they scroll
 /// in.
@@ -133,7 +134,7 @@ impl Rosier {
                                 div()
                                     .text_size(px(17.0))
                                     .line_height(px(25.0))
-                                    .child(concat!("Rosier ", env!("CARGO_PKG_VERSION"))),
+                                    .child(concat!("Rosier Meta Indexer ", env!("CARGO_PKG_VERSION"))),
                             )
                             .child(
                                 div()
@@ -141,6 +142,13 @@ impl Rosier {
                                     .line_height(px(18.0))
                                     .text_color(theme::text_faint())
                                     .child(format!("{COPYRIGHT} · {}", t("about.mit"))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .text_color(theme::text_faint())
+                                    .child(format!("{FORK_COPYRIGHT} · {}", t("about.mit"))),
                             ),
                     ),
             )

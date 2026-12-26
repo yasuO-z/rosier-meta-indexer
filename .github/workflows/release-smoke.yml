@@ -32,7 +32,6 @@ on:
       - ".github/actions/setup-build/**"
       - ".github/scripts/release-notes.sh"
       - ".github/workflows/build-artifacts.yml"
-      - ".github/workflows/windows-packages.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/release-smoke.yml"
   # Every pull request, so "release ok" (a required check) always reports;
@@ -109,8 +108,6 @@ jobs:
     uses: ./.github/workflows/build-artifacts.yml
     with:
       tag: ${{ needs.config.outputs.tag }}
-    secrets:
-      APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
 
   checksums:
     needs: [config, build]
@@ -132,17 +129,17 @@ jobs:
         run: |
           ls -l
           for f in \
-            "rosier-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
-            "rosier-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
-            "rosier-${TAG}-x86_64-pc-windows-msvc.zip" \
-            "rosier-${TAG}-aarch64-apple-darwin.zip"; do
+            "rosier-meta-indexer-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "rosier-meta-indexer-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            "rosier-meta-indexer-${TAG}-x86_64-pc-windows-msvc.zip" \
+            "rosier-meta-indexer-${TAG}-aarch64-apple-darwin.zip"; do
             test -s "${f}" || { echo "::error::missing ${f}"; exit 1; }
           done
-          sha256sum -- rosier-* > checksums.txt
+          sha256sum -- rosier-meta-indexer-* > checksums.txt
           sha256sum --check checksums.txt
-          tar tzf "rosier-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-          unzip -l "rosier-${TAG}-x86_64-pc-windows-msvc.zip"
-          unzip -l "rosier-${TAG}-aarch64-apple-darwin.zip" | grep -E 'Contents/(MacOS/rosier|Info.plist|Frameworks/libmpv)'
+          tar tzf "rosier-meta-indexer-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          unzip -l "rosier-meta-indexer-${TAG}-x86_64-pc-windows-msvc.zip"
+          unzip -l "rosier-meta-indexer-${TAG}-aarch64-apple-darwin.zip" | grep -E 'Contents/(MacOS/rosier-meta-indexer|Info.plist|Frameworks/libmpv)'
 
   # The check the branch rule requires (see rust.yml): passes when every job
   # before it passed or was skipped (not a release pull request).

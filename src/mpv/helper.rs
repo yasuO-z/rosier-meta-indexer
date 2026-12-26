@@ -100,6 +100,17 @@ pub(super) fn probe_duration(path: &Path) -> Result<f64> {
     }
 }
 
+pub(super) fn probe_metadata(path: &Path) -> Result<Vec<(String, String)>> {
+    start_reaper();
+    match POOL.call(Request::ProbeMeta(path.into()), deadline(true))? {
+        Some(reply) => match reply.result()? {
+            Reply::Meta(tags) => Ok(tags),
+            _ => bail!("invalid decoder metadata reply"),
+        },
+        None => crate::decoder::guard(path, || super::probe_metadata_inner(&mut super::Kept::default(), path)),
+    }
+}
+
 fn exit(code: i32) -> ! {
     // SAFETY: this is only called inside a helper. Do not run C atexit
     // handlers or flush process-wide streams: a stuck native thread could
@@ -179,6 +190,10 @@ pub(crate) fn run() -> Result<()> {
             Request::Probe(path) => crate::decoder::guard(
                 &path,
                 AssertUnwindSafe(|| super::probe_duration_inner(&mut kept, &path).map(Reply::Duration)),
+            ),
+            Request::ProbeMeta(path) => crate::decoder::guard(
+                &path,
+                AssertUnwindSafe(|| super::probe_metadata_inner(&mut kept, &path).map(Reply::Meta)),
             ),
             Request::Sleep(ms) => {
                 std::thread::sleep(Duration::from_millis(u64::from(ms.min(120_000))));

@@ -28,11 +28,15 @@ pub fn lang_file(db_path: &Path) -> PathBuf {
     db_path.with_file_name("lang")
 }
 
+/// The app folder name under data and cache roots, distinct from upstream
+/// `rosier` so both can coexist without sharing a database or cache.
+const APP_DIR: &str = "rosier-meta-indexer";
+
 /// rosier's folder in the user's cache (a fresh one per test run).
 pub fn cache_root() -> PathBuf {
     // Tests must not fill the user's own cache.
     #[cfg(test)]
-    return test_cache_root().join("rosier");
+    return test_cache_root().join(APP_DIR);
     #[cfg(not(test))]
     rosier_cache()
 }
@@ -67,19 +71,17 @@ pub fn rosier_cache() -> PathBuf {
 /// It was under HOME when one was set (Git Bash and MSYS set it, and HOME is
 /// then the user's profile folder), else in the temporary folder. Nothing when
 /// XDG_DATA_HOME is set (it was honoured before too) or elsewhere than Windows,
-/// where the folder has not moved.
+/// No legacy upstream `rosier` data folders are migrated automatically so an
+/// existing upstream Rosier library is never touched.
 pub fn legacy_rosier_data() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    legacy_in(&|k| std::env::var_os(k))
+    Vec::new()
 }
 
 fn rosier_data_in(var: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> PathBuf {
     let base = set(var, "XDG_DATA_HOME")
         .or_else(|| windows.then(|| set(var, "LOCALAPPDATA")).flatten())
         .or_else(|| xdg(var, "XDG_DATA_HOME", ".local/share"));
-    base.unwrap_or_else(std::env::temp_dir).join("rosier")
+    base.unwrap_or_else(std::env::temp_dir).join(APP_DIR)
 }
 
 fn rosier_cache_in(var: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> PathBuf {
@@ -91,27 +93,24 @@ fn rosier_cache_in(var: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> Pat
 
 fn cache_in(var: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> PathBuf {
     if let Some(dir) = set(var, "XDG_CACHE_HOME") {
-        return dir.join("rosier");
+        return dir.join(APP_DIR);
     }
     // Beside the data on Windows, in a folder of its own, so the cache's
     // size (rosier info) and clearing it never take in the library.
     if windows && let Some(local) = set(var, "LOCALAPPDATA") {
-        return local.join("rosier").join("cache");
+        return local.join(APP_DIR).join("cache");
     }
-    xdg(var, "XDG_CACHE_HOME", ".cache").unwrap_or_else(std::env::temp_dir).join("rosier")
+    xdg(var, "XDG_CACHE_HOME", ".cache").unwrap_or_else(std::env::temp_dir).join(APP_DIR)
 }
 
+#[cfg(test)]
 fn legacy_in(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     if set(var, "XDG_DATA_HOME").is_some() {
         return Vec::new();
     }
-    // Where an earlier version started the same way would have put it
-    // first: under HOME when there is one, else the temporary folder. Then
-    // the profile folder, for a library made from Git Bash and now opened
-    // from the Start menu.
-    let under = |home: PathBuf| home.join(".local/share").join("rosier");
+    let under = |home: PathBuf| home.join(".local/share").join(APP_DIR);
     let mut out: Vec<PathBuf> = set(var, "HOME").map(under).into_iter().collect();
-    out.push(std::env::temp_dir().join("rosier"));
+    out.push(std::env::temp_dir().join(APP_DIR));
     if let Some(profile) = set(var, "USERPROFILE").map(under)
         && !out.contains(&profile)
     {
@@ -209,20 +208,23 @@ mod tests {
     #[test]
     fn windows_keeps_the_library_in_local_app_data_not_the_temporary_folder() {
         let win = [("LOCALAPPDATA", "C:/Users/u/AppData/Local")];
-        assert_eq!(rosier_data_in(&env(&win), true), PathBuf::from("C:/Users/u/AppData/Local/rosier"));
-        assert_eq!(rosier_cache_in(&env(&win), true), PathBuf::from("C:/Users/u/AppData/Local/rosier/cache"));
+        assert_eq!(rosier_data_in(&env(&win), true), PathBuf::from("C:/Users/u/AppData/Local/rosier-meta-indexer"));
+        assert_eq!(
+            rosier_cache_in(&env(&win), true),
+            PathBuf::from("C:/Users/u/AppData/Local/rosier-meta-indexer/cache")
+        );
         // Git Bash sets HOME; the library still goes to the Windows folder.
         let bash = [("LOCALAPPDATA", "C:/L"), ("HOME", "C:/Users/u")];
-        assert_eq!(rosier_data_in(&env(&bash), true), PathBuf::from("C:/L/rosier"));
-        assert_eq!(legacy_in(&env(&bash))[0], PathBuf::from("C:/Users/u/.local/share/rosier"));
+        assert_eq!(rosier_data_in(&env(&bash), true), PathBuf::from("C:/L/rosier-meta-indexer"));
+        assert_eq!(legacy_in(&env(&bash))[0], PathBuf::from("C:/Users/u/.local/share/rosier-meta-indexer"));
         // An XDG variable set on purpose wins everywhere.
         let xdg_set = [("LOCALAPPDATA", "C:/L"), ("XDG_DATA_HOME", "D:/data"), ("XDG_CACHE_HOME", "D:/cache")];
-        assert_eq!(rosier_data_in(&env(&xdg_set), true), PathBuf::from("D:/data/rosier"));
-        assert_eq!(rosier_cache_in(&env(&xdg_set), true), PathBuf::from("D:/cache/rosier"));
+        assert_eq!(rosier_data_in(&env(&xdg_set), true), PathBuf::from("D:/data/rosier-meta-indexer"));
+        assert_eq!(rosier_cache_in(&env(&xdg_set), true), PathBuf::from("D:/cache/rosier-meta-indexer"));
         // Elsewhere LOCALAPPDATA means nothing.
         let unix = [("LOCALAPPDATA", "/x"), ("HOME", "/home/u")];
-        assert_eq!(rosier_data_in(&env(&unix), false), PathBuf::from("/home/u/.local/share/rosier"));
-        assert_eq!(rosier_cache_in(&env(&unix), false), PathBuf::from("/home/u/.cache/rosier"));
+        assert_eq!(rosier_data_in(&env(&unix), false), PathBuf::from("/home/u/.local/share/rosier-meta-indexer"));
+        assert_eq!(rosier_cache_in(&env(&unix), false), PathBuf::from("/home/u/.cache/rosier-meta-indexer"));
     }
 
     #[test]
@@ -275,19 +277,19 @@ mod tests {
     fn old_folders_are_looked_for_only_where_the_default_moved() {
         let bash = [("HOME", "C:/Users/u"), ("USERPROFILE", "C:/Users/u")];
         let found = legacy_in(&env(&bash));
-        assert_eq!(found[0], PathBuf::from("C:/Users/u/.local/share/rosier"));
+        assert_eq!(found[0], PathBuf::from("C:/Users/u/.local/share/rosier-meta-indexer"));
         assert_eq!(found.len(), 2, "the profile folder once, then the temporary folder");
         // From the Start menu (no HOME): the temporary folder an earlier
         // version used there first, then the profile folder Git Bash used.
         let start_menu = [("USERPROFILE", "C:/Users/u")];
         let found = legacy_in(&env(&start_menu));
-        assert_eq!(found[0], std::env::temp_dir().join("rosier"));
-        assert_eq!(found[1], PathBuf::from("C:/Users/u/.local/share/rosier"));
+        assert_eq!(found[0], std::env::temp_dir().join("rosier-meta-indexer"));
+        assert_eq!(found[1], PathBuf::from("C:/Users/u/.local/share/rosier-meta-indexer"));
         // XDG_DATA_HOME was honoured before too: nothing moved.
         assert!(legacy_in(&env(&[("XDG_DATA_HOME", "D:/x")])).is_empty());
         // The cache never is the data folder.
         let same = [("LOCALAPPDATA", "C:/L"), ("XDG_CACHE_HOME", "C:/L")];
-        assert_eq!(rosier_cache_in(&env(&same), true), PathBuf::from("C:/L/rosier/cache"));
+        assert_eq!(rosier_cache_in(&env(&same), true), PathBuf::from("C:/L/rosier-meta-indexer/cache"));
     }
 
     #[test]
@@ -296,8 +298,12 @@ mod tests {
         if std::env::var_os("HOME").is_some_and(|h| !h.is_empty()) {
             assert!(data_home().is_some());
         }
-        assert!(rosier_data().ends_with("rosier"));
+        assert!(rosier_data().ends_with("rosier-meta-indexer"));
         let cache = rosier_cache();
-        assert!(cache.ends_with("rosier") || cache.ends_with("rosier/cache"), "{}", cache.display());
+        assert!(
+            cache.ends_with("rosier-meta-indexer") || cache.ends_with("rosier-meta-indexer/cache"),
+            "{}",
+            cache.display()
+        );
     }
 }

@@ -10,14 +10,14 @@ set -eu
 cd "$(dirname "$0")/../.."
 tag=$1
 target=$2
-bin=${3:-target/release/rosier}
+bin=${3:-target/release/rosier-meta-indexer}
 
-name="rosier-${tag}-${target}"
+name="rosier-meta-indexer-${tag}-${target}"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name"
-cp "$bin" "$stage/$name/rosier"
-chmod 0755 "$stage/$name/rosier"
+cp "$bin" "$stage/$name/rosier-meta-indexer"
+chmod 0755 "$stage/$name/rosier-meta-indexer"
 cp LICENSE CHANGELOG.md "$stage/$name/"
 [ -f README.md ] && cp README.md "$stage/$name/"
 cp -R third_party "$stage/$name/third_party"

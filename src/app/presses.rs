@@ -12,7 +12,7 @@ pub(crate) struct OnScreen {
     panes: Vec<bool>,
     side_by_side: bool,
     /// The dialogs and menus that are open.
-    open: [bool; 7],
+    open: [bool; 14],
     settings: Option<crate::ui_settings::Shown>,
     /// The rows of the recently opened.
     recent: usize,
@@ -28,6 +28,13 @@ impl Rosier {
                 self.show_help,
                 self.confirm_remove.is_some(),
                 self.folder_menu.is_some(),
+                self.tag_menu.is_some(),
+                self.tag_dialog.is_some(),
+                self.filter_dialog.is_some(),
+                self.saved_query_menu.is_some(),
+                self.saved_query_dialog.is_some(),
+                self.prompts_dialog.is_some(),
+                self.models_dialog.is_some(),
                 self.recent_menu.is_some(),
                 self.layout_open,
                 self.top_more,

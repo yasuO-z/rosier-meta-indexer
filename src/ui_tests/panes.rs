@@ -156,7 +156,7 @@ fn the_info_panel_reads_a_generated_pictures_prompt(cx: &mut TestAppContext) {
     let g = h
         .wait_for(|r| r.panes[0].info.as_ref().filter(|(at, _)| *at == i).and_then(|(_, info)| info.generation.clone()))
         .unwrap();
-    assert_eq!((g.tool, g.prompt.as_str()), ("AUTOMATIC1111", "photo of a duck"));
+    assert_eq!((g.tool.as_str(), g.prompt.as_str()), ("AUTOMATIC1111", "photo of a duck"));
     assert_eq!(g.negative.as_deref(), Some("monochrome"));
     assert_eq!(g.settings.as_deref(), Some("Steps: 15, Sampler: UniPC, Seed: 235284042"));
 }

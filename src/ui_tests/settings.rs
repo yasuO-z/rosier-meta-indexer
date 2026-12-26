@@ -5,7 +5,7 @@
 use super::*;
 use crate::prefs::{FirstBook, FirstView, Settings, TileMotion};
 use crate::ui::drawn_bounds;
-use crate::ui_settings::{Page, STORE_REVIEW_URL};
+use crate::ui_settings::Page;
 
 /// Clicks the element drawn as `name`.
 fn click(h: &mut Harness, name: &str) {
@@ -119,10 +119,10 @@ fn up_and_down_go_through_the_pages(cx: &mut TestAppContext) {
     assert_eq!(page(&mut h), Some(Page::General));
     h.keys("down");
     assert_eq!(page(&mut h), Some(Page::Viewer));
-    h.keys("down down down down down down");
+    h.keys("down down down down down");
     assert_eq!(page(&mut h), Some(Page::About));
     h.keys("up");
-    assert_eq!(page(&mut h), Some(Page::Support));
+    assert_eq!(page(&mut h), Some(Page::Privacy));
 }
 
 /// The language is picked from its list, which Esc or a press beside it closes
@@ -403,6 +403,7 @@ fn books_open_as_set_unless_something_else_decides(cx: &mut TestAppContext) {
 fn settings_changed_in_private_mode_are_kept(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     open_page(&mut h, Page::Privacy);
+    h.keys("end");
     click(&mut h, "settings-private");
     assert!(h.read(|r| r.private && !r.thumbs.keep));
     click(&mut h, "settings-Viewer");
@@ -413,41 +414,6 @@ fn settings_changed_in_private_mode_are_kept(cx: &mut TestAppContext) {
     assert!(text.contains("wheel zoom\n") && !text.contains("img_3") && !text.contains("trip"), "{text}");
     let mut h = h.restart(cx);
     assert_eq!(h.read(|r| (r.settings.wheel_zooms, r.private, r.screen)), (true, false, Screen::Browse));
-}
-
-/// The page opens what was clicked and nothing before. The Store's row is only
-/// there when rosier came from the Store.
-#[gpui::test]
-fn the_support_page_opens_github_and_the_store(cx: &mut TestAppContext) {
-    let mut h = Harness::open(cx, true);
-    open_page(&mut h, Page::Support);
-    let pictures = |r: &Rosier| r.settings_window.as_ref()?.support.pictures.clone();
-    let shown = h.wait_for(pictures).expect("the pictures are read");
-    let bottom = shown[0].as_bytes(0).unwrap().last().copied();
-    assert_eq!(bottom, Some(0), "the picture ends in the card");
-    assert_eq!(h.cx.opened_url(), None, "nothing opens until asked");
-    for (row, url) in [
-        ("support-sponsor", "https://github.com/sponsors/nao1215"),
-        ("support-star", "https://github.com/nao1215/rosier"),
-    ] {
-        click(&mut h, row);
-        assert_eq!(h.cx.opened_url().as_deref(), Some(url));
-    }
-    assert!(!h.read(|r| r.settings_window.as_ref().unwrap().support.from_store));
-    assert!(drawn_bounds("support-review").is_none());
-    h.update(|r, cx| {
-        r.settings_window.as_mut().unwrap().support.from_store = true;
-        cx.notify();
-    });
-    click(&mut h, "support-review");
-    assert_eq!(h.cx.opened_url().as_deref(), Some(STORE_REVIEW_URL));
-    assert!(drawn_bounds("support-review").unwrap().bottom() < drawn_bounds("settings-window").unwrap().bottom());
-    // The pictures go with the page.
-    crate::render_images::DROPPED_IMAGES.with_borrow_mut(Vec::clear);
-    h.keys("down");
-    assert!(h.read(|r| pictures(r).is_none()));
-    let dropped = crate::render_images::DROPPED_IMAGES.with_borrow(|d| d.clone());
-    assert!(shown.iter().all(|i| dropped.contains(&i.id)));
 }
 
 /// The scrollbar of the licenses goes to the end and back, and leaves the
@@ -491,7 +457,7 @@ fn the_licenses_are_searched_and_left_step_by_step(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     open_page(&mut h, Page::About);
     click(&mut h, "about-source");
-    assert_eq!(h.cx.opened_url().as_deref(), Some("https://github.com/nao1215/rosier"));
+    assert_eq!(h.cx.opened_url().as_deref(), Some("https://github.com/yasuO-z/rosier-meta-indexer"));
     click(&mut h, "about-licenses");
     let licenses = |r: &Rosier| {
         let licenses = r.settings_window.as_ref()?.licenses.as_ref()?;
@@ -594,7 +560,6 @@ fn the_settings_fit_a_small_window_in_every_language(cx: &mut TestAppContext) {
             ),
             (Page::Search, &["settings-prompts"]),
             (Page::Privacy, &["settings-private"]),
-            (Page::Support, &["support-sponsor", "support-star"]),
             (Page::About, &["about-source", "about-licenses"]),
         ] {
             click(&mut h, &format!("settings-{at:?}"));
@@ -653,7 +618,7 @@ fn a_page_is_put_back_to_how_rosier_comes(cx: &mut TestAppContext) {
     let password = crate::lock::Password::new("fox-1").unwrap();
     h.update(|r, _| r.set_password(Some(password)).unwrap());
     let usual = crate::prefs::Settings::default();
-    for page in [Page::Search, Page::Support, Page::About] {
+    for page in [Page::Search, Page::About] {
         click(&mut h, &format!("settings-{page:?}"));
         assert!(!button(), "{page:?}");
     }

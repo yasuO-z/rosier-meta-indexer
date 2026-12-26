@@ -1,23 +1,26 @@
-[![rosier | AlternativeTo](https://alternativeto.net/static/badges/badge-compact-color.svg)](https://alternativeto.net/software/rosier/about/?utm_source=badge&utm_medium=referral)
-<!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
-[![All Contributors](https://img.shields.io/badge/all_contributors-3-orange.svg?style=flat-square)](#contributors-)
-<!-- ALL-CONTRIBUTORS-BADGE:END -->
-[![CI](https://github.com/nao1215/rosier/actions/workflows/rust.yml/badge.svg)](https://github.com/nao1215/rosier/actions/workflows/rust.yml)
-![Coverage](https://raw.githubusercontent.com/nao1215/octocovs-central-repo/main/badges/nao1215/rosier/coverage.svg)
-[![Gitleaks](https://github.com/nao1215/rosier/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/nao1215/rosier/actions/workflows/gitleaks.yml)
-[![Trivy](https://github.com/nao1215/rosier/actions/workflows/trivy.yml/badge.svg)](https://github.com/nao1215/rosier/actions/workflows/trivy.yml)
-[![cargo-deny](https://github.com/nao1215/rosier/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/nao1215/rosier/actions/workflows/cargo-deny.yml)
-[![GitHub downloads](https://img.shields.io/github/downloads/nao1215/rosier/total?label=GitHub%20downloads)](https://github.com/nao1215/rosier/releases)
-[![crates.io downloads](https://img.shields.io/crates/d/rosier?label=crates.io%20downloads)](https://crates.io/crates/rosier)
-[![License](https://img.shields.io/github/license/nao1215/rosier)](./LICENSE)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nao1215/rosier/badge)](https://scorecard.dev/viewer/?uri=github.com/nao1215/rosier)
+[![CI](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/rust.yml/badge.svg)](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/rust.yml)
+[![Gitleaks](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/gitleaks.yml)
+[![cargo-deny](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/cargo-deny.yml/badge.svg)](https://github.com/yasuO-z/rosier-meta-indexer/actions/workflows/cargo-deny.yml)
+[![GitHub downloads](https://img.shields.io/github/downloads/yasuO-z/rosier-meta-indexer/total?label=GitHub%20downloads)](https://github.com/yasuO-z/rosier-meta-indexer/releases)
+[![License](https://img.shields.io/github/license/yasuO-z/rosier-meta-indexer)](./LICENSE)
 
 
-# rosier
+# rosier-meta-indexer
 
-A fast viewer for huge folders of pictures and videos. Watch up to four at once, or read a comic.
+An independent fork of [nao1215/rosier](https://github.com/nao1215/rosier) — a fast viewer for huge folders of pictures, videos, and comics — extended with AI generation metadata indexing, structured search, tagging, NSFW controls, and local model management.
 
-rosier reads your folders where they are and never moves, renames or uploads a file. It runs on Linux, Windows and macOS, in 11 languages. [Website](https://rosierviewer.com/) · [Privacy policy / プライバシーポリシー](https://rosierviewer.com/privacy/)
+Like upstream rosier, it reads your folders where they are and never moves, renames, or modifies your original files. It runs on Linux, Windows, and macOS, in 11 languages. [Privacy policy / プライバシーポリシー](docs/privacy/index.html)
+
+## Fork Additions (AI Metadata & Model Management)
+
+- **AI Metadata Extraction**: Structured parsing for A1111 / Forge / SD.Next, ComfyUI (API & UI workflows, Animated WebP), NovelAI (including Stealth PNG), InvokeAI, Fooocus, SwarmUI, EasyDiffusion, and video metadata (`libmpv` + optional `ffprobe` fallback), plus full metadata rebuild.
+- **Right-Side Inspector Panel**: Collapsible metadata panel in the library browser with prompt copy, tags, quick marks, and ComfyUI node inspection.
+- **Advanced Search & Filters**: Structured query syntax (`steps:`, `cfg:`, `sampler:`, `seed:`, `model:`, `model_hash:`, `size:`, `rating:`, `nsfw:`, `tag:`, `-field:` exclusions, `|` OR, ranges, wildcards), detailed filter dialog with ComfyUI node rules (`AND`/`OR`/`NOT` + autocomplete), saved queries, and prompt frequency/similarity explorer.
+- **Custom Tags & Batch Operations**: Create/rename/delete tags, filter by multiple tags (`AND`/`OR`), quick-tag in the inspector, and apply batch edits across multi-selected items.
+- **NSFW Controls**: Manual and keyword-based automatic NSFW tagging, per-item NSFW blur, and global Hide NSFW filtering.
+- **Local Model Management**: Scan local model folders, import ComfyUI `extra_model_paths.yaml` with checkbox selection, compute SHA256/AutoV2 hashes with `model:` search resolution, inspect library model usage, and optional (default OFF) Civitai sync (`civitai.com` with `civitai.red` fallback and image/video still thumbnails).
+
+---
 
 ![A tour of rosier: browsing the library, stepping through owl photos and zooming in, a video, reading a comic two pages at a time, four slideshows at once, and picture in picture over the library](docs/images/tour.webp)
 
@@ -173,54 +176,23 @@ Checked in December 2026. ? means we found no clear answer. Photos is Windows 11
 
 ## Install
 
-| OS | Install with | Other ways |
-|:--|:--|:--|
-| Windows | Microsoft Store (x64 and ARM) | Scoop or the zip (x64 and ARM) |
-| macOS | Homebrew (Apple silicon) | `.dmg` or `.zip` |
-| Linux | `.deb`, `.rpm`, `.apk`, AUR or AppImage (x86_64 and ARM) | `.tar.gz`, crates.io |
+| OS | Install with |
+|:--|:--|
+| Windows | Portable `.zip` (x64 and ARM) |
+| macOS | `.dmg` or `.zip` (Apple silicon) |
+| Linux | `.deb`, `.rpm`, `.apk`, `.AppImage`, or `.tar.gz` (x86_64 and ARM) |
 
-The files are on [Releases](https://github.com/nao1215/rosier/releases). `x86_64` is for Intel and AMD, `aarch64` for ARM (Snapdragon, Apple silicon, Raspberry Pi 5 and the like).
+Prebuilt archives are published on [GitHub Releases](https://github.com/yasuO-z/rosier-meta-indexer/releases). `x86_64` is for Intel and AMD, `aarch64` for ARM (Snapdragon, Apple silicon, Raspberry Pi 5 and the like).
 
 ### Windows
 
-<a href="https://apps.microsoft.com/detail/9mzhbm21ch39"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft"/></a>
+Extract the `.zip` archive from [Releases](https://github.com/yasuO-z/rosier-meta-indexer/releases) and run `rosier-meta-indexer.exe`. `libmpv` is included. Because the binary is unsigned, SmartScreen may warn on the first run: choose "More info", then "Run anyway".
 
-The Microsoft Store build runs on Windows 10 22H2 and later, on x64 and ARM PCs.
-
-<details>
-<summary>With Scoop</summary>
-
-```sh
-scoop bucket add nao1215 https://github.com/nao1215/scoop-bucket
-```
-
-```sh
-scoop install rosier
-```
-
-SmartScreen does not warn: Scoop downloads the zip itself, so Windows does not mark the files as coming from the internet.
-
-</details>
-
-<details>
-<summary>From the zip</summary>
-
-Extract the zip and run `rosier.exe`. libmpv is included. The program is unsigned, so SmartScreen warns on the first run: choose "More info", then "Run anyway".
-
-</details>
-
-Rosier appears in Explorer's "Open with" for pictures, videos and books. With Scoop or the zip, the first screen adds it there and to the Start menu, for your user only. No file type's default app changes: to open photos with rosier on a double-click, pick Rosier under Settings > Apps > Default apps.
+Rosier appears in Explorer's "Open with" for pictures, videos and books, and adds a Start menu entry for your user on first run. No file type's default app changes automatically.
 
 ### macOS
 
-```sh
-brew install --cask nao1215/tap/rosier
-```
-
-<details>
-<summary>From the .dmg or .zip</summary>
-
-Open the `.dmg` and drag Rosier to Applications, or unzip the `.zip` and move `Rosier.app` there. libmpv is included. The app is not notarized by Apple, so macOS stops it the first time:
+Download the `.dmg` or `.zip` from [Releases](https://github.com/yasuO-z/rosier-meta-indexer/releases). Open the `.dmg` and drag `Rosier Meta Indexer.app` to Applications, or unzip the `.zip` and move `Rosier Meta Indexer.app` there. `libmpv` is included. The app is not notarized by Apple, so macOS stops it the first time:
 
 | Step | |
 |:--|:--|
@@ -228,9 +200,7 @@ Open the `.dmg` and drag Rosier to Applications, or unzip the `.zip` and move `R
 | 2 | Open System Settings > Privacy & Security, scroll to Security, and choose Open Anyway next to the message about Rosier. |
 | 3 | Confirm with your password. Rosier opens, and from then on it opens normally. |
 
-On macOS 14 and earlier, right-clicking Rosier.app and choosing Open does the same.
-
-</details>
+On macOS 14 and earlier, right-clicking `Rosier Meta Indexer.app` and choosing Open does the same.
 
 ### Linux
 
@@ -239,57 +209,32 @@ On macOS 14 and earlier, right-clicking Rosier.app and choosing Open does the sa
 | `.deb` | Debian, Ubuntu, Linux Mint | installed with it |
 | `.rpm` | Fedora, openSUSE | installed with it when your repositories have it |
 | `.apk` | Alpine Linux 3.24 and later | installed with it |
-| [AUR](https://aur.archlinux.org/packages/rosier-bin) | Arch Linux | install `mpv` with it |
 | `.AppImage` | any distribution with glibc 2.35 or newer | included |
 | `.tar.gz` | any distribution with glibc 2.35 or newer | install it yourself (below) |
 
 Debian and Ubuntu:
 
 ```sh
-sudo apt install ./rosier-*-x86_64-unknown-linux-gnu.deb
+sudo apt install ./rosier-meta-indexer-*-x86_64-unknown-linux-gnu.deb
 ```
 
 Fedora:
 
 ```sh
-sudo dnf install ./rosier-*-x86_64-unknown-linux-gnu.rpm
-```
-
-Arch Linux, with an AUR helper such as yay (the package is maintained by Dominiquini):
-
-```sh
-yay -S rosier-bin mpv
+sudo dnf install ./rosier-meta-indexer-*-x86_64-unknown-linux-gnu.rpm
 ```
 
 AppImage: make it executable and run it.
 
 ```sh
-chmod +x rosier-*-x86_64-unknown-linux-gnu.AppImage
-```
-
-[AM and AppMan](https://github.com/ivan-hc/AM) fetch the AppImage for you, add Rosier to the app menu and update it with your other apps. For every user of the computer:
-
-```sh
-am -i rosier
-```
-
-For your user only:
-
-```sh
-appman -i rosier
+chmod +x rosier-meta-indexer-*-x86_64-unknown-linux-gnu.AppImage
 ```
 
 <details>
 <summary>Alpine</summary>
 
-Trust the key the packages are signed with (once), then install.
-
 ```sh
-sudo wget -O /etc/apk/keys/rosier-apk.rsa.pub https://github.com/nao1215/rosier/releases/latest/download/rosier-apk.rsa.pub
-```
-
-```sh
-sudo apk add ./rosier-*-x86_64-alpine-linux-musl.apk
+sudo apk add --allow-untrusted ./rosier-meta-indexer-*-x86_64-alpine-linux-musl.apk
 ```
 
 </details>
@@ -302,16 +247,13 @@ Install libmpv from your distribution (`libmpv2` on Debian and Ubuntu, `mpv-libs
 </details>
 
 <details>
-<summary>From crates.io</summary>
+<summary>Build from source</summary>
 
-You need Rust, libmpv (see Linux above) and libjpeg-turbo. On Debian and Ubuntu, the build also needs these packages:
+You need Rust (see `rust-toolchain.toml`), `libmpv`, and `libjpeg-turbo`. On Debian and Ubuntu:
 
 ```sh
 sudo apt install libturbojpeg0-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libx11-xcb-dev
-```
-
-```sh
-cargo install rosier
+cargo build --release --locked
 ```
 
 </details>
@@ -319,22 +261,22 @@ cargo install rosier
 <details>
 <summary>Verifying a release</summary>
 
-From v0.3.0 on, `checksums.txt` is signed with cosign, and each release carries SLSA provenance (`rosier-<tag>.intoto.jsonl`), GitHub build attestations and a CycloneDX SBOM (`rosier-<tag>-sbom.cdx.json`). With the files of one release in the current directory, `<tag>` being its tag (such as `v0.22.0`):
+Each release includes `checksums.txt` signed with cosign, SLSA provenance (`rosier-meta-indexer-<tag>.intoto.jsonl`), GitHub build attestations, and a CycloneDX SBOM (`rosier-meta-indexer-<tag>-sbom.cdx.json`). With the files of one release in the current directory, `<tag>` being its tag (such as `v0.1.0`):
 
 ```sh
 sha256sum --ignore-missing --check checksums.txt
 ```
 
 ```sh
-cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-identity "https://github.com/nao1215/rosier/.github/workflows/release.yml@refs/tags/<tag>" --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-identity "https://github.com/yasuO-z/rosier-meta-indexer/.github/workflows/release.yml@refs/tags/<tag>" --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
 ```
 
 ```sh
-slsa-verifier verify-artifact <archive> --provenance-path rosier-<tag>.intoto.jsonl --source-uri github.com/nao1215/rosier --source-tag <tag>
+slsa-verifier verify-artifact <archive> --provenance-path rosier-meta-indexer-<tag>.intoto.jsonl --source-uri github.com/yasuO-z/rosier-meta-indexer --source-tag <tag>
 ```
 
 ```sh
-gh attestation verify <archive> --repo nao1215/rosier
+gh attestation verify <archive> --repo yasuO-z/rosier-meta-indexer
 ```
 
 </details>
@@ -373,11 +315,11 @@ rosier info
 
 ```text
 FIELD            VALUE
-version          0.22.0
+version          0.1.0
 os               linux
 architecture     x86_64
-database         /home/you/.local/share/rosier/rosier.db
-cache            /home/you/.cache/rosier
+database         /home/you/.local/share/rosier-meta-indexer/rosier.db
+cache            /home/you/.cache/rosier-meta-indexer
 database_status  created
 sources          1
 present          1250
@@ -434,30 +376,9 @@ Press `?` in rosier for the keys that work on the screen you are on. On macOS, C
 | Q | Hide everything, and again to go back | Hide everything, and again to go back |
 | Esc | | Back to the library |
 
-## License
+## License & Credits
 
-[MIT](LICENSE). Pictures in this README: see [docs/images/CREDITS.md](docs/images/CREDITS.md).
-
-## Contributors ✨
-
-Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/docs/en/emoji-key)):
-
-<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
-<!-- prettier-ignore-start -->
-<!-- markdownlint-disable -->
-<table>
-  <tbody>
-    <tr>
-      <td align="center" valign="top" width="14.28%"><a href="https://debimate.jp/"><img src="https://avatars.githubusercontent.com/u/22737008?v=4?s=64" width="64px;" alt="CHIKAMATSU Naohiro"/><br /><sub><b>CHIKAMATSU Naohiro</b></sub></a><br /><a href="https://github.com/nao1215/rosier/commits?author=nao1215" title="Code">💻</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/moneymonkey11"><img src="https://avatars.githubusercontent.com/u/188824102?v=4?s=64" width="64px;" alt="Wu Keyu"/><br /><sub><b>Wu Keyu</b></sub></a><br /><a href="https://github.com/nao1215/rosier/issues?q=author%3Amoneymonkey11" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="14.28%"><a href="https://github.com/s10"><img src="https://avatars.githubusercontent.com/u/540697?v=4?s=64" width="64px;" alt="Vladislav Gusev"/><br /><sub><b>Vladislav Gusev</b></sub></a><br /><a href="https://github.com/nao1215/rosier/commits?author=s10" title="Code">💻</a></td>
-    </tr>
-  </tbody>
-</table>
-
-<!-- markdownlint-restore -->
-<!-- prettier-ignore-end -->
-
-<!-- ALL-CONTRIBUTORS-LIST:END -->
-
-This project follows the [all-contributors](https://github.com/all-contributors/all-contributors) specification. Contributions of any kind welcome!
+- Licensed under the [MIT License](LICENSE).
+- Original project: [nao1215/rosier](https://github.com/nao1215/rosier) by Naohiro CHIKAMATSU and its contributors.
+- Fork maintained by [yasuO-z](https://github.com/yasuO-z).
+- Pictures in this README: see [docs/images/CREDITS.md](docs/images/CREDITS.md).

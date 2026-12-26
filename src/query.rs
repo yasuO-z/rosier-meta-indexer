@@ -2,6 +2,12 @@
 //!
 //! A file stays when every word appears somewhere in its path below its library
 //! folder, whichever way it is written, and no word typed after a hyphen does.
+//! Structured `field:value` tokens (and `-field:value` exclusions) are parsed
+//! into clauses alongside the plain text words.
+
+#[path = "query/filter.rs"]
+mod filter;
+pub use filter::*;
 
 /// `s` as the search compares it.
 ///
@@ -85,28 +91,41 @@ fn left_out(c: char) -> bool {
 
 /// The most words a search looks for.
 const MAX_WORDS: usize = 16;
+/// The most structured `field:value` clauses parsed from one search box string.
+const MAX_CLAUSES: usize = 64;
 
-/// What was typed, split into folded words.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What was typed, split into folded words and structured filter clauses.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
     words: Vec<String>,
     /// Those typed after a hyphen, which must not be there.
     without: Vec<String>,
+    /// Structured `field:value` and `-field:value` clauses.
+    clauses: Vec<Clause>,
 }
 
 impl Query {
     /// Reads what was typed. A word typed twice is looked for once. Past
     /// `MAX_WORDS` words the rest are left out, so a long paste does not hold
-    /// up the window.
+    /// up the window. Known `field:value` tokens are parsed as structured
+    /// clauses (up to `MAX_CLAUSES`).
     pub fn new(text: &str) -> Self {
         let mut query = Query::default();
-        for typed in text.split_whitespace() {
-            if query.words.len() + query.without.len() == MAX_WORDS {
-                break;
-            }
+        for typed in tokenize(text) {
             // Full-width too, and the minus sign.
             let word = typed.trim_start_matches(['-', '－', '−']);
-            let list = if word.len() < typed.len() { &mut query.without } else { &mut query.words };
+            let negated = word.len() < typed.len();
+            if query.clauses.len() < MAX_CLAUSES
+                && let Some((key, val)) = word.split_once(':')
+                && let Some(clause) = parse_clause(negated, key, val)
+            {
+                query.clauses.push(clause);
+                continue;
+            }
+            if query.words.len() + query.without.len() == MAX_WORDS {
+                continue;
+            }
+            let list = if negated { &mut query.without } else { &mut query.words };
             // `.ts` is the extension, not the letters somewhere in a name.
             let dot = if word.starts_with(['.', '．']) { "." } else { "" };
             let word = match fold(word) {
@@ -121,7 +140,25 @@ impl Query {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.without.is_empty()
+        self.words.is_empty() && self.without.is_empty() && self.clauses.is_empty()
+    }
+
+    pub fn clauses(&self) -> &[Clause] {
+        &self.clauses
+    }
+
+    pub fn has_text_terms(&self) -> bool {
+        !self.words.is_empty() || !self.without.is_empty()
+    }
+
+    /// Whether the query explicitly asks to include NSFW items (overriding `hide_nsfw`).
+    pub fn allows_nsfw(&self) -> bool {
+        self.clauses.iter().any(Clause::allows_nsfw)
+    }
+
+    /// Whether answering this query requires loading folded positive prompts.
+    pub fn needs_prompts(&self) -> bool {
+        self.has_text_terms() || self.clauses.iter().any(|c| matches!(c.field, FieldClause::Prompt(_)))
     }
 
     /// Whether every word is in `key` (see the function `key`), and none of

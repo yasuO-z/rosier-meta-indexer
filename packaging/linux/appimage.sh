@@ -12,7 +12,7 @@ cd "$(dirname "$0")/../.."
 tag=$1
 target=$2
 linuxdeploy=$3
-bin=${4:-target/release/rosier}
+bin=${4:-target/release/rosier-meta-indexer}
 case "$target" in
   x86_64-*) multiarch=x86_64-linux-gnu ;;
   aarch64-*) multiarch=aarch64-linux-gnu ;;
@@ -23,23 +23,23 @@ libmpv=$(ls /usr/lib/$multiarch/libmpv.so.2 /usr/lib/$multiarch/libmpv.so.1 2>/d
 
 app=$(mktemp -d)/AppDir
 trap 'rm -rf "$(dirname "$app")"' EXIT
-install -Dm0755 "$bin" "$app/usr/bin/rosier"
-packaging/linux/desktop-files.sh "$app" "$bin" rosier
-doc="$app/usr/share/doc/rosier"
+install -Dm0755 "$bin" "$app/usr/bin/rosier-meta-indexer"
+packaging/linux/desktop-files.sh "$app" "$bin" rosier-meta-indexer
+doc="$app/usr/share/doc/rosier-meta-indexer"
 install -Dm0644 LICENSE "$doc/LICENSE"
 install -Dm0644 THIRD_PARTY_LICENSES.html "$doc/THIRD_PARTY_LICENSES.html"
 cp -R third_party "$doc/third_party"
 
 mkdir -p dist
-out="$(pwd)/dist/rosier-${tag}-${target}.AppImage"
+out="$(pwd)/dist/rosier-meta-indexer-${tag}-${target}.AppImage"
 # libmpv is loaded at run time, so linuxdeploy is told about it; it then
 # bundles libmpv's own dependencies (FFmpeg and the rest) as well.
 APPIMAGE_EXTRACT_AND_RUN=1 LDAI_OUTPUT="$out" OUTPUT="$out" \
   "$linuxdeploy" --appdir "$app" \
-  --executable "$app/usr/bin/rosier" \
+  --executable "$app/usr/bin/rosier-meta-indexer" \
   --library "$libmpv" \
-  --desktop-file "$app/usr/share/applications/rosier.desktop" \
-  --icon-file "$app/usr/share/icons/hicolor/256x256/apps/rosier.png" \
+  --desktop-file "$app/usr/share/applications/rosier-meta-indexer.desktop" \
+  --icon-file "$app/usr/share/icons/hicolor/256x256/apps/rosier-meta-indexer.png" \
   --output appimage > /dev/null
 chmod 0755 "$out"
-echo "dist/rosier-${tag}-${target}.AppImage"
+echo "dist/rosier-meta-indexer-${tag}-${target}.AppImage"

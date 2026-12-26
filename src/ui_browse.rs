@@ -59,7 +59,9 @@ impl Rosier {
         let vp = window.viewport_size();
         self.sidebar_shown = theme::sidebar_fit(self.sidebar_w, f32::from(vp.width));
         let side_w = if self.sidebar_visible { self.sidebar_shown + theme::GUTTER } else { 0.0 };
-        let main_w = f32::from(vp.width) - side_w - 2.0 * theme::GUTTER;
+        self.inspector_shown = theme::inspector_fit(f32::from(vp.width), side_w);
+        let insp_w = if self.inspector_visible { self.inspector_shown + theme::GUTTER } else { 0.0 };
+        let main_w = f32::from(vp.width) - side_w - insp_w - 2.0 * theme::GUTTER;
         let avail = (main_w - 2.0 * theme::GRID_PAD).max(120.0);
         let (cols, cell_w) = grid::columns(avail, self.tile_size, theme::TILE_GAP);
         if self.sidebar_drag.is_some() && !self.justified && cols != self.cols {
@@ -102,6 +104,7 @@ impl Rosier {
             this.want_rows_ahead();
             this.flush_wanted();
             this.count_pages(cx);
+            this.read_browse_info(cx);
             this.update_ambient(ambient_size, cx);
         });
 
@@ -228,6 +231,9 @@ impl Rosier {
                 )
         });
 
+        let bulk_bar = (!self.selected_set.is_empty()).then(|| self.render_bulk_bar(cx));
+        let filter_chips = self.render_filter_chips(cx);
+
         let grid_panel = div()
             .flex_grow_1()
             .min_h_0()
@@ -240,6 +246,8 @@ impl Rosier {
             .overflow_hidden()
             .children(pip_banner)
             .children(banner)
+            .children(bulk_bar)
+            .children(filter_chips)
             // Without a title bar of rosier's (a Linux desktop draws it, or
             // full screen) the search box sits at the panel's top right.
             .when(self.titlebar_h == 0.0, |d| {
@@ -270,8 +278,11 @@ impl Rosier {
                     .p(px(theme::GUTTER))
                     .when(self.sidebar_visible, |d| d.child(self.render_sidebar(cx)))
                     .child(div().flex_grow_1().min_w_0().h_full().flex().flex_col().child(grid_panel))
+                    .when(self.inspector_visible, |d| d.child(self.render_inspector(cx)))
                     .when(self.sidebar_visible, |d| d.child(self.render_sidebar_edge(cx))),
             )
+            .children(self.render_tag_menu(cx))
+            .children(self.render_saved_query_menu(cx))
             .into_any_element()
     }
 
@@ -764,6 +775,232 @@ impl Rosier {
             }
         }
 
+        // Tags section (below Sources, outside side_rows keyboard navigation).
+        let tag_counts = self.lib.tag_counts(self.kind);
+        let mode_label = match self.tag_mode {
+            crate::tags::TagMode::And => t("tags.mode-and"),
+            crate::tags::TagMode::Or => t("tags.mode-or"),
+        };
+        rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl_4()
+                .pr_3()
+                .pt(px(20.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .flex_grow_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_faint())
+                        .child(t("side.tags")),
+                )
+                .child(
+                    div()
+                        .id("side-tags-mode")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(theme::R_BADGE))
+                        .cursor_pointer()
+                        .bg(theme::raised())
+                        .hover(|s| s.bg(theme::raised_hover()))
+                        .text_size(px(10.0))
+                        .text_color(theme::text_dim())
+                        .child(mode_label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_tag_mode(cx))),
+                )
+                .when(!self.tag_filter.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("side-tags-clear")
+                            .p_0p5()
+                            .rounded(px(theme::R_BADGE))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::raised_hover()))
+                            .tooltip(crate::ui::tip(t("tags.clear-filter")))
+                            .child(icon(Icon::Close, 12.0, theme::text_dim()))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_tag_filter(cx))),
+                    )
+                })
+                .child(
+                    div()
+                        .id("side-tags-add")
+                        .p_0p5()
+                        .rounded(px(theme::R_BADGE))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised_hover()))
+                        .tooltip(crate::ui::tip(t("tags.create")))
+                        .child(icon(Icon::Plus, 12.0, theme::text_dim()))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_create_tag_dialog(window, cx))),
+                )
+                .into_any_element(),
+        );
+        for (k, tag) in self.lib.tags.iter().enumerate() {
+            let tag_id = tag.id;
+            let active = self.tag_filter.contains(&tag_id);
+            let n = tag_counts.get(&tag_id).copied().unwrap_or(0);
+            rows.push(
+                div()
+                    .id(("side-tag", k))
+                    .group("side-tag")
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.0))
+                    .mb(px(2.0))
+                    .pl_3()
+                    .pr_2()
+                    .mx_2()
+                    .rounded(px(theme::RADIUS))
+                    .text_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .when(active, |d| {
+                        d.bg(theme::raised_active()).border_color(theme::glass_edge()).text_color(theme::text())
+                    })
+                    .when(!active, |d| {
+                        d.border_color(gpui::rgba(0x00000000))
+                            .text_color(theme::text_dim())
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    })
+                    .child(div().flex_grow_1().min_w_0().truncate().child(format!("#{}", tag.name)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .group_hover("side-tag", |s| s.opacity(0.0))
+                            .child(thousands(n)),
+                    )
+                    .child(
+                        div()
+                            .id(("side-tag-more", k))
+                            .absolute()
+                            .right(px(6.0))
+                            .p_0p5()
+                            .rounded(px(theme::R_BADGE))
+                            .opacity(0.0)
+                            .group_hover("side-tag", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(theme::raised_hover()))
+                            .child(icon(Icon::More, 12.0, theme::text_dim()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.tag_menu = Some((tag_id, ev.position()));
+                                cx.notify();
+                            })),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.tag_menu = Some((tag_id, ev.position));
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tag_filter(tag_id, cx)))
+                    .into_any_element(),
+            );
+        }
+
+        // Saved queries section (below Tags, outside side_rows keyboard navigation).
+        rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl_4()
+                .pr_3()
+                .pt(px(20.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .flex_grow_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_faint())
+                        .child(t("side.saved-queries")),
+                )
+                .child(
+                    div()
+                        .id("side-saved-add")
+                        .p_0p5()
+                        .rounded(px(theme::R_BADGE))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised_hover()))
+                        .tooltip(crate::ui::tip(t("saved_query.create")))
+                        .child(icon(Icon::Plus, 12.0, theme::text_dim()))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_save_query_dialog(window, cx))),
+                )
+                .into_any_element(),
+        );
+        for (k, q) in self.lib.saved_queries.iter().enumerate() {
+            let qid = q.id;
+            rows.push(
+                div()
+                    .id(("side-saved", k))
+                    .group("side-saved")
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.0))
+                    .mb(px(2.0))
+                    .pl_3()
+                    .pr_2()
+                    .mx_2()
+                    .rounded(px(theme::RADIUS))
+                    .text_sm()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::rgba(0x00000000))
+                    .text_color(theme::text_dim())
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    .child(icon(Icon::Search, 12.0, theme::text_faint()))
+                    .child(div().flex_grow_1().min_w_0().truncate().child(q.name.clone()))
+                    .child(
+                        div()
+                            .id(("side-saved-more", k))
+                            .absolute()
+                            .right(px(6.0))
+                            .p_0p5()
+                            .rounded(px(theme::R_BADGE))
+                            .opacity(0.0)
+                            .group_hover("side-saved", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(theme::raised_hover()))
+                            .child(icon(Icon::More, 12.0, theme::text_dim()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.saved_query_menu = Some((qid, ev.position()));
+                                cx.notify();
+                            })),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.saved_query_menu = Some((qid, ev.position));
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_saved_query(qid, cx)))
+                    .into_any_element(),
+            );
+        }
+
         if !self.lib.excluded.is_empty() {
             rows.push(section(t("side.hidden")).into_any_element());
             for (k, x) in self.lib.excluded.iter().enumerate() {
@@ -820,12 +1057,28 @@ impl Rosier {
             .child(div().h(px(4.0)).flex_none())
             .child(
                 div()
-                    .id("sidebar-scroll")
+                    .relative()
                     .flex_grow_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.sidebar_scroll)
-                    .pb_2()
-                    .children(rows),
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("sidebar-scroll")
+                            .flex_grow_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .pr(px(8.0))
+                            .pb_2()
+                            .children(rows),
+                    )
+                    .child(
+                        self.scroll_scrollbar(Bar::Sidebar, &self.sidebar_scroll, cx)
+                            .top(px(2.0))
+                            .bottom(px(4.0))
+                            .right(px(2.0)),
+                    ),
             )
             .child(
                 div()
@@ -1011,6 +1264,66 @@ impl Rosier {
                 },
             )))
             .child(icon(Icon::TilesLarge, 16.0, theme::text_faint()));
+        let active_filters = self.filter.active_chips().len();
+        let filter_btn = button("filter-open-btn")
+            .h(px(24.0))
+            .px_2()
+            .gap_1()
+            .tooltip(crate::ui::tip(t("tip.filter")))
+            .child(icon(Icon::Search, 14.0, if active_filters > 0 { theme::accent() } else { theme::text_faint() }))
+            .when(active_filters > 0, |d| {
+                d.child(div().text_size(px(11.0)).text_color(theme::accent()).child(active_filters.to_string()))
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.open_filter_dialog(cx)));
+        let prompts_btn = button("prompts-open-btn")
+            .h(px(24.0))
+            .px_2()
+            .tooltip(crate::ui::tip(t("tip.prompts")))
+            .child(icon(
+                Icon::PromptSearch,
+                14.0,
+                if self.prompts_dialog.is_some() { theme::accent() } else { theme::text_faint() },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.open_prompts_dialog(cx)));
+        let models_btn = button("models-open-btn")
+            .h(px(24.0))
+            .px_2()
+            .tooltip(crate::ui::tip(t("tip.models")))
+            .child(icon(
+                Icon::Library,
+                14.0,
+                if self.models_dialog.is_some() { theme::accent() } else { theme::text_faint() },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.open_models_dialog(cx)));
+        let nsfw_blur_btn = button("nsfw-blur-toggle")
+            .h(px(24.0))
+            .px_2()
+            .tooltip(crate::ui::tip(t("tip.nsfw_blur")))
+            .child(icon(
+                if self.settings.blur_nsfw { Icon::EyeOff } else { Icon::Eye },
+                14.0,
+                if self.settings.blur_nsfw { theme::accent() } else { theme::text_faint() },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_blur_nsfw(cx)));
+        let nsfw_hide_btn = button("nsfw-hide-toggle")
+            .h(px(24.0))
+            .px_2()
+            .tooltip(crate::ui::tip(t("tip.nsfw_hide")))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .when(self.settings.hide_nsfw, |d| d.line_through().text_color(theme::danger()))
+                    .when(!self.settings.hide_nsfw, |d| d.text_color(theme::text_faint()))
+                    .child("NSFW"),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_hide_nsfw(cx)));
+        let inspector_btn = button("inspector-toggle")
+            .h(px(24.0))
+            .px_2()
+            .tooltip(crate::ui::tip(t("tip.inspector")))
+            .child(icon(Icon::Info, 15.0, if self.inspector_visible { theme::accent() } else { theme::text_faint() }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)));
         div()
             .h(px(theme::STATUS_H + 4.0))
             .flex_none()
@@ -1036,6 +1349,12 @@ impl Rosier {
             .child(layout_ctl)
             .child(sort_ctl)
             .child(size_ctl)
+            .child(filter_btn)
+            .child(prompts_btn)
+            .child(models_btn)
+            .child(nsfw_blur_btn)
+            .child(nsfw_hide_btn)
+            .child(inspector_btn)
             .into_any_element()
     }
 
@@ -1464,7 +1783,52 @@ impl Rosier {
                 .bg(theme::scrim_light())
                 .children((0..stars).map(|_| icon(Icon::StarFill, 10.0, theme::star())))
         });
-        let selected = self.selected == Some(i);
+        // A small badge at bottom-left for NSFW items.
+        let nsfw_badge = self.lib.is_nsfw(i).then(|| {
+            div()
+                .absolute()
+                .bottom(px(8.0))
+                .left_2()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(theme::R_BADGE))
+                .bg(theme::scrim())
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::danger())
+                .child("NSFW")
+        });
+        let is_multi = self.selected_set.contains(&i);
+        let any_multi = !self.selected_set.is_empty();
+        let select_top = if badge.is_some() { px(32.0) } else { px(8.0) };
+        let select_box = div()
+            .id(("tile-select", i))
+            .absolute()
+            .top(select_top)
+            .left_2()
+            .size(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::R_BADGE))
+            .border_1()
+            .border_color(if is_multi { theme::accent() } else { gpui::rgba(0xffffffc0) })
+            .bg(if is_multi { theme::accent() } else { theme::scrim_light() })
+            .cursor_pointer()
+            .when(!any_multi, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
+            .when(is_multi, |d| d.child(icon(Icon::Check, 12.0, gpui::white())))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let file = file.clone();
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = this.lib.find(&file) {
+                        this.toggle_select_tile(i, cx);
+                    }
+                }
+            }));
+        let selected = self.selected == Some(i) || is_multi;
         div()
             .id(("tile", i))
             .group("tile")
@@ -1483,7 +1847,9 @@ impl Rosier {
             .child(thumb)
             .children(veil)
             .children(badge)
+            .child(select_box)
             .children(progress)
+            .children(nsfw_badge)
             .children(rating)
             .child(hide)
             .child(fav)
@@ -1497,7 +1863,7 @@ impl Rosier {
                     .size_full()
                     .rounded(px(theme::R_TILE))
                     .border_3()
-                    .border_color(theme::media_accent())
+                    .border_color(if is_multi { theme::accent() } else { theme::media_accent() })
                     .child(div().size_full().border_1().border_color(gpui::rgba(0x00000080)))
             }))
             // A video plays and a book flips through its pages under the
@@ -1513,14 +1879,186 @@ impl Rosier {
                     },
                 ))
             })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                // Click plays the file in the pane being picked for, or else
-                // in the focused pane.
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(i) = this.lib.find(&file) else { return };
+                let mods = ev.modifiers();
+                if crate::keys::shortcut(&mods) {
+                    this.toggle_select_tile(i, cx);
+                    return;
+                }
+                if mods.shift {
+                    this.range_select_tile(i, cx);
+                    return;
+                }
+                let was_selected = this.selected == Some(i);
+                this.selected_set.clear();
+                this.selection_anchor = Some(i);
                 this.selected = Some(i);
                 this.side_cursor = None;
-                this.open(i, cx);
+                if this.inspector_visible && (ev.click_count() < 2 || !was_selected) {
+                    this.read_browse_info(cx);
+                } else {
+                    this.open(i, cx);
+                }
                 cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// Active filter chips strip shown above the grid when any detailed filter
+    /// or ComfyUI node rule is active.
+    fn render_filter_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chips = self.filter.active_chips();
+        if chips.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("filter-chips")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px(px(theme::GRID_PAD))
+                .py_1()
+                .flex_none()
+                .border_b_1()
+                .border_color(theme::line())
+                .text_xs()
+                .children(chips.into_iter().enumerate().map(|(k, (chip, label))| {
+                    div()
+                        .id(("filter-chip-rm", k))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(theme::R_BADGE))
+                        .bg(theme::raised_active())
+                        .hover(|s| s.bg(theme::raised_hover()))
+                        .cursor_pointer()
+                        .text_color(theme::text())
+                        .child(div().max_w(px(260.0)).truncate().child(label))
+                        .child(icon(Icon::Close, 10.0, theme::text_faint()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_filter_chip(chip, cx)))
+                }))
+                .child(
+                    button("filter-chips-save")
+                        .h(px(22.0))
+                        .px_2()
+                        .text_xs()
+                        .child(t("saved_query.save-current"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_save_query_dialog(window, cx))),
+                )
+                .child(
+                    button("filter-chips-clear")
+                        .h(px(22.0))
+                        .px_2()
+                        .text_xs()
+                        .child(t("filter.clear"))
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_all_filters(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+    /// multi-selected. Intentionally excludes all destructive/file-mutation
+    /// actions to preserve rosier's read-only philosophy.
+    fn render_bulk_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.selected_set.len();
+        let common_tags = self.bulk_common_tags();
+        let all_fav = self.selected_set.iter().all(|&i| self.lib.is_favorite(i));
+        let all_nsfw = self.selected_set.iter().all(|&i| self.lib.is_nsfw(i));
+        div()
+            .id("bulk-bar")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px(px(theme::GRID_PAD))
+            .py_1p5()
+            .min_h(px(40.0))
+            .flex_none()
+            .bg(theme::accent_soft())
+            .border_b_1()
+            .border_color(theme::line())
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(tf("bulk.selected", &[("n", thousands(count))])),
+            )
+            .child(
+                button("bulk-select-all")
+                    .h(px(24.0))
+                    .px_2()
+                    .child(t("bulk.select-all"))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_all(cx))),
+            )
+            .child(
+                button("bulk-clear")
+                    .h(px(24.0))
+                    .px_2()
+                    .child(t("bulk.clear"))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx))),
+            )
+            .child(div().w(px(1.0)).h(px(18.0)).bg(theme::line()))
+            .child(div().flex().flex_row().items_center().gap_0p5().children((1..=5u8).map(|n| {
+                button(SharedString::from(format!("bulk-rate-{n}")))
+                    .h(px(24.0))
+                    .px_1()
+                    .child(icon(Icon::StarFill, 12.0, theme::star()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.bulk_set_rating(n, cx)))
+            })))
+            .child(
+                button("bulk-rate-0")
+                    .h(px(24.0))
+                    .px_1p5()
+                    .child("0")
+                    .on_click(cx.listener(|this, _, _, cx| this.bulk_set_rating(0, cx))),
+            )
+            .child(
+                button("bulk-fav")
+                    .h(px(24.0))
+                    .px_2()
+                    .child(icon(
+                        if all_fav { Icon::HeartFill } else { Icon::Heart },
+                        13.0,
+                        if all_fav { theme::accent() } else { theme::text_dim() },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.bulk_set_favorite(!all_fav, cx))),
+            )
+            .child(
+                button("bulk-nsfw")
+                    .h(px(24.0))
+                    .px_2()
+                    .text_color(if all_nsfw { theme::danger() } else { theme::text_dim() })
+                    .child("NSFW")
+                    .on_click(cx.listener(move |this, _, _, cx| this.bulk_set_nsfw(!all_nsfw, cx))),
+            )
+            .child(div().w(px(1.0)).h(px(18.0)).bg(theme::line()))
+            .child(div().w(px(150.0)).flex_none().child(self.bulk_tag_input.clone()))
+            .children(common_tags.into_iter().take(6).enumerate().map(|(k, tag)| {
+                let tag_id = tag.id;
+                div()
+                    .id(("bulk-tag-rm", k))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(theme::R_BADGE))
+                    .bg(theme::raised())
+                    .hover(|s| s.bg(theme::raised_hover()))
+                    .cursor_pointer()
+                    .text_color(theme::text())
+                    .child(format!("#{}", tag.name))
+                    .child(icon(Icon::Close, 10.0, theme::text_faint()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.bulk_remove_tag(tag_id, cx)))
             }))
             .into_any_element()
     }

@@ -1,10 +1,10 @@
 [package]
-name = "rosier"
-version = "0.22.0"
+name = "rosier-meta-indexer"
+version = "0.1.0"
 edition = "2024"
-description = "A fast picture and video viewer for large folders"
+description = "A fast picture and video viewer for large folders with AI metadata indexing and model management"
 license = "MIT"
-repository = "https://github.com/nao1215/rosier"
+repository = "https://github.com/yasuO-z/rosier-meta-indexer"
 readme = "README.md"
 keywords = ["image-viewer", "video-player", "slideshow", "gpui", "gallery"]
 categories = ["multimedia::images", "multimedia::video", "gui"]
@@ -92,6 +92,9 @@ jxl = "0.8"
 bytemuck = "1.25.2"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # What clippy checks beyond its default set; CI fails on any of it. Each one
 # is here because it finds something worth knowing: an unsafe block nobody
@@ -128,16 +131,16 @@ wildcard_imports = "warn"
 # packaging/linux/rpm.sh: `cargo generate-rpm` packs the files it staged
 # under target/rpmroot.
 [package.metadata.generate-rpm]
-name = "rosier"
-summary = "Fast viewer for huge folders of pictures and videos"
+name = "rosier-meta-indexer"
+summary = "Fast viewer for huge folders of pictures and videos with AI metadata indexing"
 license = "MIT"
-url = "https://github.com/nao1215/rosier"
+url = "https://github.com/yasuO-z/rosier-meta-indexer"
 assets = [
-    { source = "target/rpmroot/usr/bin/rosier", dest = "/usr/bin/rosier", mode = "755" },
-    { source = "target/rpmroot/usr/share/applications/rosier.desktop", dest = "/usr/share/applications/rosier.desktop", mode = "644" },
-    { source = "target/rpmroot/usr/share/icons/hicolor/*/apps/rosier.*", dest = "/usr/share/icons/hicolor/", mode = "644" },
-    { source = "target/rpmroot/usr/share/doc/rosier/*", dest = "/usr/share/doc/rosier/", mode = "644", doc = true },
-    { source = "target/rpmroot/usr/share/doc/rosier/third_party/**/*", dest = "/usr/share/doc/rosier/third_party/", mode = "644", doc = true },
+    { source = "target/rpmroot/usr/bin/rosier-meta-indexer", dest = "/usr/bin/rosier-meta-indexer", mode = "755" },
+    { source = "target/rpmroot/usr/share/applications/rosier-meta-indexer.desktop", dest = "/usr/share/applications/rosier-meta-indexer.desktop", mode = "644" },
+    { source = "target/rpmroot/usr/share/icons/hicolor/*/apps/rosier-meta-indexer.*", dest = "/usr/share/icons/hicolor/", mode = "644" },
+    { source = "target/rpmroot/usr/share/doc/rosier-meta-indexer/*", dest = "/usr/share/doc/rosier-meta-indexer/", mode = "644", doc = true },
+    { source = "target/rpmroot/usr/share/doc/rosier-meta-indexer/third_party/**/*", dest = "/usr/share/doc/rosier-meta-indexer/third_party/", mode = "644", doc = true },
 ]
 auto-req = "builtin"
 

@@ -14,18 +14,22 @@ use gpui::{
 };
 
 mod controls;
+mod filter;
 mod folder_colors;
 pub(crate) mod hide;
 mod library;
 mod marks;
 mod menus;
+mod models;
 mod page_thumbs;
 mod presses;
 mod readers;
 mod recent;
 mod restore;
+mod saved_query;
 mod sidebar;
 mod split;
+mod tags;
 pub(crate) mod tile_play;
 mod tiles;
 
@@ -44,6 +48,28 @@ use crate::thumbcache::{self, ThumbCache};
 use crate::video::Msg;
 use crate::viewer::loupe::HeldBy;
 use crate::{db, desktop, grid, i18n, pip, session, theme, thumbpool, ui, watch};
+
+/// Loads cached structured AI metadata from SQLite when present, otherwise
+/// parses the file and caches the result when `keep` is true.
+fn load_or_read_ai_meta(
+    db_path: &std::path::Path,
+    entry: &crate::media::Entry,
+    keep: bool,
+    ffprobe_fallback: bool,
+    store_workflow: bool,
+) -> Option<crate::ai_meta::Generation> {
+    if keep
+        && let Ok(conn) = db::open(db_path)
+        && let Ok(Some(cached)) = db::get_ai_meta(&conn, entry.id)
+    {
+        return cached;
+    }
+    let parsed = crate::ai_meta::read_with_options(&entry.path, ffprobe_fallback);
+    if keep && let Ok(conn) = db::open(db_path) {
+        let _ = db::set_ai_meta_if_unchanged(&conn, entry, parsed.as_ref(), store_workflow);
+    }
+    parsed
+}
 
 /// Whether a video's place, length or volume moved since the last tick,
 /// so the window has something new to draw.
@@ -191,6 +217,26 @@ pub(crate) enum Mark {
     Rating(i64, u8),
     Favorite(i64, bool),
     Hidden(i64, bool),
+    Nsfw(i64, Option<crate::nsfw::NsfwState>),
+    AutoNsfw(i64, bool),
+    TagCreate {
+        temp_id: i64,
+        name: String,
+        items: Vec<i64>,
+    },
+    TagRename(i64, String),
+    TagDelete(i64),
+    TagAdd(i64, i64),
+    TagRemove(i64, i64),
+    SavedQueryUpsert {
+        temp_id: Option<i64>,
+        name: String,
+        query_json: String,
+        created: i64,
+        modified: i64,
+    },
+    SavedQueryRename(i64, String, i64),
+    SavedQueryDelete(i64),
     /// Where a video stopped, and how long it is.
     Watch(i64, db::Watch),
     /// Which parts of a video were watched, and for how long.
@@ -318,6 +364,61 @@ pub struct Rosier {
     pub(crate) confirm_remove: Option<i64>,
     /// Whether the library sidebar is shown (Ctrl+B).
     pub(crate) sidebar_visible: bool,
+    /// Whether the library right-side inspector panel is shown (I).
+    pub(crate) inspector_visible: bool,
+    /// The inspector width drawn in the window's current size (`theme::inspector_fit`).
+    pub(crate) inspector_shown: f32,
+    pub(crate) inspector_scroll: gpui::ScrollHandle,
+    /// Cached metadata for the selected item in the library inspector.
+    pub(crate) browse_info: Option<(i64, crate::media::Version, crate::camera::Info)>,
+    /// The item currently being read in the background for the library inspector.
+    browse_info_reading: Option<(i64, crate::media::Version)>,
+    /// Whether the ComfyUI nodes section in the inspector is expanded.
+    pub(crate) inspector_nodes_open: bool,
+    /// Progress of a full metadata rebuild: `(done, total)`.
+    pub(crate) rebuilding_meta: Option<(usize, usize)>,
+    rebuild_turn: Arc<std::sync::atomic::AtomicU32>,
+    /// Comma-separated keywords used for automatic NSFW detection.
+    pub(crate) nsfw_tags: String,
+    /// Progress of an NSFW keyword re-evaluation: `(done, total)`.
+    pub(crate) reevaluating_nsfw: Option<(usize, usize)>,
+    reeval_nsfw_turn: Arc<std::sync::atomic::AtomicU32>,
+    /// Selected tag ids used to filter the library grid.
+    pub(crate) tag_filter: Vec<i64>,
+    pub(crate) tag_mode: crate::tags::TagMode,
+    /// Open context menu for a sidebar tag row.
+    pub(crate) tag_menu: Option<(i64, gpui::Point<gpui::Pixels>)>,
+    /// Open dialog to create or rename a tag.
+    pub(crate) tag_dialog: Option<crate::ui_tags::TagDialog>,
+    pub(crate) tag_dialog_error: Option<String>,
+    pub(crate) tag_dialog_input: Entity<crate::search::SearchInput>,
+    pub(crate) inspector_tag_input: Entity<crate::search::SearchInput>,
+    pub(crate) bulk_tag_input: Entity<crate::search::SearchInput>,
+    /// Multi-selected entry indices in the library grid.
+    pub(crate) selected_set: HashSet<usize>,
+    /// Anchor entry index for Shift+click range selection.
+    pub(crate) selection_anchor: Option<usize>,
+    /// Structured filter configured via the detailed filter dialog.
+    pub(crate) filter: crate::query::SearchFilter,
+    /// Pre-computed SQLite hit set for active ComfyUI node rules (`None` when none).
+    pub(crate) node_matches: Option<HashSet<i64>>,
+    node_query_seq: u64,
+    /// Detailed filter dialog state while open.
+    pub(crate) filter_dialog: Option<crate::ui_filter::FilterDialogState>,
+    /// Open context menu for a sidebar saved query row.
+    pub(crate) saved_query_menu: Option<(i64, gpui::Point<gpui::Pixels>)>,
+    /// Open dialog to save or rename a saved query.
+    pub(crate) saved_query_dialog: Option<crate::ui_saved_query::SavedQueryDialog>,
+    pub(crate) saved_query_dialog_error: Option<String>,
+    pub(crate) saved_query_dialog_input: Entity<crate::search::SearchInput>,
+    /// Prompt aggregation & similarity modal state while open.
+    pub(crate) prompts_dialog: Option<crate::ui_prompts::PromptsDialogState>,
+    pub(crate) prompts_query_seq: u64,
+    /// Offline local model management modal state while open.
+    pub(crate) models_dialog: Option<crate::ui_models::ModelsDialogState>,
+    pub(crate) models_task: Option<crate::ui_models::ModelTaskProgress>,
+    pub(crate) models_cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) models_usage_seq: u64,
     /// Light or dark as chosen in the settings; None follows the system.
     pub(crate) scheme_choice: Option<bool>,
     pub(crate) sidebar_w: f32,
@@ -507,7 +608,7 @@ pub struct Rosier {
 
     /// Blurred image of the selection, behind the glass panels.
     pub(crate) ambient: Option<Arc<RenderImage>>,
-    ambient_for: Option<usize>,
+    pub(crate) ambient_for: Option<usize>,
     ambient_size: (u32, u32),
     /// The backdrop for `ambient_for` is being made.
     ambient_loading: bool,
@@ -632,6 +733,57 @@ impl Rosier {
         let search =
             cx.new(|cx| crate::search::SearchInput::new(i18n::t("search.placeholder").into(), focus.clone(), cx));
         cx.subscribe(&search, |this, _, ev, cx| this.on_search(ev, cx)).detach();
+        let tag_dialog_input = cx.new(|cx| {
+            crate::search::SearchInput::new(i18n::t("tags.name-placeholder").into(), focus.clone(), cx).in_dialog()
+        });
+        cx.subscribe(&tag_dialog_input, |this, _, ev, cx| match ev {
+            crate::search::SearchEvent::Confirm => this.confirm_tag_dialog(cx),
+            crate::search::SearchEvent::Leave => this.close_tag_dialog(cx),
+            crate::search::SearchEvent::Changed => {
+                if this.tag_dialog_error.take().is_some() {
+                    cx.notify();
+                }
+            }
+            crate::search::SearchEvent::Enter => {}
+        })
+        .detach();
+        let saved_query_dialog_input = cx.new(|cx| {
+            crate::search::SearchInput::new(i18n::t("saved_query.name-placeholder").into(), focus.clone(), cx)
+                .in_dialog()
+        });
+        cx.subscribe(&saved_query_dialog_input, |this, _, ev, cx| match ev {
+            crate::search::SearchEvent::Confirm => this.confirm_saved_query_dialog(cx),
+            crate::search::SearchEvent::Leave => this.close_saved_query_dialog(cx),
+            crate::search::SearchEvent::Changed => {
+                if this.saved_query_dialog_error.take().is_some() {
+                    cx.notify();
+                }
+            }
+            crate::search::SearchEvent::Enter => {}
+        })
+        .detach();
+        let inspector_tag_input = cx.new(|cx| {
+            crate::search::SearchInput::new(i18n::t("tags.add-placeholder").into(), focus.clone(), cx).in_dialog()
+        });
+        cx.subscribe(&inspector_tag_input, |this, input, ev, cx| {
+            if matches!(ev, crate::search::SearchEvent::Confirm) {
+                let text = input.read(cx).text();
+                this.add_tag_to_selected(&text, cx);
+                input.update(cx, |s, cx| s.reset(cx));
+            }
+        })
+        .detach();
+        let bulk_tag_input = cx.new(|cx| {
+            crate::search::SearchInput::new(i18n::t("tags.add-placeholder").into(), focus.clone(), cx).in_dialog()
+        });
+        cx.subscribe(&bulk_tag_input, |this, input, ev, cx| {
+            if matches!(ev, crate::search::SearchEvent::Confirm) {
+                let text = input.read(cx).text();
+                this.bulk_add_tag(&text, cx);
+                input.update(cx, |s, cx| s.reset(cx));
+            }
+        })
+        .detach();
         let mut this = Self {
             #[cfg(test)]
             test_prefetch_completed: 0,
@@ -694,6 +846,41 @@ impl Rosier {
             help_scroll: gpui::ScrollHandle::new(),
             confirm_remove: None,
             sidebar_visible: true,
+            inspector_visible: false,
+            inspector_shown: theme::INSPECTOR_W,
+            inspector_scroll: gpui::ScrollHandle::new(),
+            browse_info: None,
+            browse_info_reading: None,
+            inspector_nodes_open: false,
+            rebuilding_meta: None,
+            rebuild_turn: Default::default(),
+            nsfw_tags: crate::nsfw::DEFAULT_TAGS.to_string(),
+            reevaluating_nsfw: None,
+            reeval_nsfw_turn: Default::default(),
+            tag_filter: Vec::new(),
+            tag_mode: crate::tags::TagMode::default(),
+            tag_menu: None,
+            tag_dialog: None,
+            tag_dialog_error: None,
+            tag_dialog_input,
+            inspector_tag_input,
+            bulk_tag_input,
+            selected_set: HashSet::new(),
+            selection_anchor: None,
+            filter: crate::query::SearchFilter::default(),
+            node_matches: None,
+            node_query_seq: 0,
+            filter_dialog: None,
+            saved_query_menu: None,
+            saved_query_dialog: None,
+            saved_query_dialog_error: None,
+            saved_query_dialog_input,
+            prompts_dialog: None,
+            prompts_query_seq: 0,
+            models_dialog: None,
+            models_task: None,
+            models_cancel: Default::default(),
+            models_usage_seq: 0,
             scheme_choice: None,
             sidebar_w: theme::SIDEBAR_W,
             sidebar_shown: theme::SIDEBAR_W,
@@ -1558,6 +1745,86 @@ impl Rosier {
         }
     }
 
+    /// Shows or hides the library right-side inspector panel (I).
+    pub(crate) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_visible = !self.inspector_visible;
+        self.rows_dirty = true;
+        if self.inspector_visible {
+            self.read_browse_info(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads the selected library item's metadata in the background while the
+    /// right-side inspector panel is open.
+    pub(crate) fn read_browse_info(&mut self, cx: &mut Context<Self>) {
+        if !self.inspector_visible {
+            return;
+        }
+        let Some(e) = self.selected.and_then(|i| self.lib.entries.get(i)).cloned() else { return };
+        let key = (e.id, e.version());
+        let same_key =
+            |a: (i64, crate::media::Version), b: (i64, crate::media::Version)| a.0 == b.0 && a.1.same_as(b.1);
+        if self.browse_info.as_ref().is_some_and(|(id, ver, _)| same_key((*id, *ver), key))
+            || self.browse_info_reading.is_some_and(|r| same_key(r, key))
+        {
+            return;
+        }
+        self.browse_info_reading = Some(key);
+        let path = e.path.clone();
+        let kind = e.kind;
+        let db_path = self.db_path.clone();
+        let ffprobe_fallback = self.settings.ffprobe_fallback;
+        let store_workflow = self.settings.store_workflow;
+        let keep = !self.private && !self.in_private_source(&e.path) && crate::library::kept(e.id);
+        let entry = e.clone();
+        cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        Kind::Book => {
+                            crate::camera::Info { comic: crate::book::comic_info(&path, None), ..Default::default() }
+                        }
+                        Kind::Image => {
+                            let mut info = crate::camera::info(&path);
+                            info.generation =
+                                load_or_read_ai_meta(&db_path, &entry, keep, ffprobe_fallback, store_workflow);
+                            info.canvas = crate::layered::larger_canvas(&path);
+                            info
+                        }
+                        Kind::Video => crate::camera::Info {
+                            generation: load_or_read_ai_meta(&db_path, &entry, keep, ffprobe_fallback, store_workflow),
+                            ..Default::default()
+                        },
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.browse_info_reading.is_some_and(|r| same_key(r, key)) {
+                    return;
+                }
+                this.browse_info_reading = None;
+                if this.lib.unchanged(&e).is_some() {
+                    if let Some(g) = info.generation.as_ref() {
+                        this.lib.ai_meta.insert(e.id, crate::ai_meta::to_item_meta(Some(g)));
+                    }
+                    if this.settings.auto_tag_nsfw
+                        && info
+                            .generation
+                            .as_ref()
+                            .is_some_and(|g| crate::nsfw::Matcher::new(&this.nsfw_tags).matches_prompt(&g.prompt))
+                    {
+                        this.maybe_auto_flag_nsfw(e.id, keep, cx);
+                    }
+                    this.browse_info = Some((e.id, e.version(), info));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Reads what the info panel says about the item pane `ix` shows, in the
     /// background: a picture's Exif lines and prompt, or a book's
     /// ComicInfo.xml.
@@ -1572,6 +1839,11 @@ impl Rosier {
         let read_from = e.clone();
         let generation = self.panes[ix].generation;
         let path = e.path.clone();
+        let db_path = self.db_path.clone();
+        let ffprobe_fallback = self.settings.ffprobe_fallback;
+        let store_workflow = self.settings.store_workflow;
+        let keep = !self.private && !self.in_private_source(&e.path) && crate::library::kept(e.id);
+        let entry = e.clone();
         cx.spawn(async move |this, cx| {
             let info = cx
                 .background_executor()
@@ -1581,7 +1853,7 @@ impl Rosier {
                         return crate::camera::Info { comic, ..Default::default() };
                     }
                     let mut info = crate::camera::info(&path);
-                    info.generation = crate::ai_meta::read(&path);
+                    info.generation = load_or_read_ai_meta(&db_path, &entry, keep, ffprobe_fallback, store_workflow);
                     info.canvas = crate::layered::larger_canvas(&path);
                     info
                 })
@@ -1594,6 +1866,17 @@ impl Rosier {
                 // The pane may have moved (1 pane kept from a split).
                 let Some(ix) = this.pane_of(generation) else { return };
                 if this.panes[ix].current() == Some(i) {
+                    if let Some(g) = info.generation.as_ref() {
+                        this.lib.ai_meta.insert(read_from.id, crate::ai_meta::to_item_meta(Some(g)));
+                    }
+                    if this.settings.auto_tag_nsfw
+                        && info
+                            .generation
+                            .as_ref()
+                            .is_some_and(|g| crate::nsfw::Matcher::new(&this.nsfw_tags).matches_prompt(&g.prompt))
+                    {
+                        this.maybe_auto_flag_nsfw(read_from.id, keep, cx);
+                    }
                     this.panes[ix].info = Some((i, info));
                     cx.notify();
                 }
@@ -1757,7 +2040,14 @@ impl Rosier {
     /// Whether a dialog covers the window: the shortcuts, the settings or
     /// the question before a folder is taken out.
     pub(crate) fn dialog_open(&self) -> bool {
-        self.show_help || self.settings_window.is_some() || self.confirm_remove.is_some()
+        self.show_help
+            || self.settings_window.is_some()
+            || self.confirm_remove.is_some()
+            || self.tag_dialog.is_some()
+            || self.filter_dialog.is_some()
+            || self.saved_query_dialog.is_some()
+            || self.prompts_dialog.is_some()
+            || self.models_dialog.is_some()
     }
 
     pub(crate) fn pause_videos(&self) {
@@ -1966,7 +2256,10 @@ impl Rosier {
         if dragged && self.blurred_at.is_some_and(|at| at.elapsed() < BLUR_STEP) {
             return;
         }
-        let gone = self.thumbs.set_blur(self.settings.blur());
+        let blur_all = self.settings.blur();
+        let blur_nsfw = self.settings.blur_nsfw.then(|| self.settings.blur_px());
+        let mut gone = self.thumbs.set_blur_mode(blur_all, blur_nsfw, |i| self.lib.is_nsfw(i));
+        gone.extend(self.strip_thumbs.set_blur_mode(None, blur_nsfw, |i| self.lib.is_nsfw(i)));
         self.blurred_at = dragged.then(Instant::now);
         self.blur_sample(cx);
         crate::render_images::drop_images(gone, cx);
@@ -2016,6 +2309,16 @@ impl Render for Rosier {
         if self.screen != Screen::Browse && self.search.read(cx).is_focused(window) {
             window.focus(&self.focus, cx);
         }
+        if (self.screen != Screen::Browse || !self.inspector_visible)
+            && self.inspector_tag_input.read(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
+        if (self.screen != Screen::Browse || self.selected_set.is_empty())
+            && self.bulk_tag_input.read(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
         self.close_undrawn_menus(f32::from(window.viewport_size().width));
         if self.screen == Screen::Split {
             self.refresh_tones(cx);
@@ -2029,6 +2332,20 @@ impl Render for Rosier {
             s.set_placeholder(i18n::t("search.placeholder").into());
             s.set_enabled(!covered);
         });
+        self.inspector_tag_input.update(cx, |s, _| {
+            s.set_placeholder(i18n::t("tags.add-placeholder").into());
+            s.set_enabled(!covered);
+        });
+        self.bulk_tag_input.update(cx, |s, _| {
+            s.set_placeholder(i18n::t("tags.add-placeholder").into());
+            s.set_enabled(!covered);
+        });
+        self.tag_dialog_input.update(cx, |s, _| {
+            s.set_placeholder(i18n::t("tags.name-placeholder").into());
+        });
+        self.saved_query_dialog_input.update(cx, |s, _| {
+            s.set_placeholder(i18n::t("saved_query.name-placeholder").into());
+        });
         let body = match self.screen {
             Screen::Onboarding => self.render_onboarding(cx),
             Screen::Browse => self.render_browse(window, cx),
@@ -2041,6 +2358,11 @@ impl Render for Rosier {
         let help = self.show_help.then(|| self.render_help(cx));
         let settings = self.render_settings(window, cx);
         let confirm = self.render_confirm_remove(cx);
+        let tag_dialog = self.render_tag_dialog(cx);
+        let filter_dialog = self.render_filter_dialog(cx);
+        let saved_query_dialog = self.render_saved_query_dialog(cx);
+        let prompts_dialog = self.render_prompts_dialog(cx);
+        let models_dialog = self.render_models_dialog(cx);
         // A save that failed, over the viewer (the library's status bar says
         // it there).
         let alert = self.save_error.clone().filter(|_| self.screen == Screen::Split).map(|note| {
@@ -2108,7 +2430,12 @@ impl Render for Rosier {
                     .children(alert)
                     .children(help)
                     .children(settings)
-                    .children(confirm),
+                    .children(confirm)
+                    .children(tag_dialog)
+                    .children(filter_dialog)
+                    .children(saved_query_dialog)
+                    .children(prompts_dialog)
+                    .children(models_dialog),
             )
             .children(ui::own_resize_edges(window).then(|| ui::resize_edges(window)).into_iter().flatten())
             .into_any_element()

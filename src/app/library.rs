@@ -143,6 +143,14 @@ impl Rosier {
                     favorites: db::favorites(&conn)?,
                     excluded: db::excluded(&conn)?,
                     hidden: db::hidden_items(&conn)?,
+                    nsfw: db::nsfw(&conn)?,
+                    tags: db::tags(&conn)?,
+                    item_tags: db::item_tags(&conn)?,
+                    saved_queries: db::saved_queries(&conn)?,
+                    model_folders: db::model_folders(&conn)?,
+                    local_models: db::local_models(&conn)?,
+                    civitai_cache: db::civitai_cache(&conn)?,
+                    ai_meta: db::all_item_meta(&conn)?,
                     watch,
                     heat,
                     loops,
@@ -323,113 +331,123 @@ impl Rosier {
                     Ok::<_, anyhow::Error>((total, index.map(|i| (i, stamp)), issues, failed))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.indexing = false;
-                let error = |e| Some(i18n::tf("status.rescan_error", &[("error", format!("{e:#}"))]));
-                match synced {
-                    Ok((total, index, issues, failed)) => {
-                        if !total.changed_ids.is_empty() {
-                            log::info!("rescan: {} file(s) changed", total.changed_ids.len());
-                        }
-                        this.lib.apply_sync(&total);
-                        // The A and B marks were in the video written over.
-                        for p in &mut this.panes {
-                            let id = p.current().and_then(|i| this.lib.entries.get(i)).map(|e| e.id);
-                            p.ab_off.take_if(|_| id.is_some_and(|id| total.changed_ids.contains(&id)));
-                        }
-                        for id in total.replaced_ids.iter().chain(&total.changed_ids) {
-                            this.watch_unsaved.remove(id);
-                            this.heat_unsaved.remove(id);
-                            this.probe_failed.remove(id);
-                            this.pages_failed.remove(id);
-                        }
-                        // An open info panel shows an edited file's details
-                        // anew (they may have been what changed).
-                        let edited =
-                            |i: usize| this.lib.entries.get(i).is_some_and(|e| total.changed_ids.contains(&e.id));
-                        let stale: Vec<usize> = (0..this.panes.len())
-                            .filter(|&ix| this.panes[ix].info.as_ref().is_some_and(|(i, _)| edited(*i)))
-                            .collect();
-                        for ix in stale {
-                            this.panes[ix].info = None;
-                            if this.show_info {
-                                this.read_info(ix, cx);
+            let _ =
+                this.update(cx, |this, cx| {
+                    this.indexing = false;
+                    let error = |e| Some(i18n::tf("status.rescan_error", &[("error", format!("{e:#}"))]));
+                    match synced {
+                        Ok((total, index, issues, failed)) => {
+                            if !total.changed_ids.is_empty() {
+                                log::info!("rescan: {} file(s) changed", total.changed_ids.len());
                             }
-                        }
-                        // A folder that just went missing or unreadable says
-                        // so, in place of the count of files gone.
-                        let new_issue = this.lib.sources.iter().find_map(|s| {
-                            let issue = *issues.get(&s.id)?;
-                            (this.lib.source_issues.get(&s.id) != Some(&issue))
-                                .then(|| issue.note(crate::grid::source_name(s)))
-                        });
-                        // A folder gone took its watch with it. It is
-                        // watched and read again once it is back.
-                        if let Some(w) = &this.watch {
-                            for s in &this.lib.sources {
-                                if issues.get(&s.id) == Some(&SourceIssue::Missing) {
-                                    w.lost(&s.path);
+                            this.lib.apply_sync(&total);
+                            // The A and B marks were in the video written over.
+                            for p in &mut this.panes {
+                                let id = p.current().and_then(|i| this.lib.entries.get(i)).map(|e| e.id);
+                                p.ab_off.take_if(|_| id.is_some_and(|id| total.changed_ids.contains(&id)));
+                            }
+                            for id in total.replaced_ids.iter().chain(&total.changed_ids) {
+                                this.watch_unsaved.remove(id);
+                                this.heat_unsaved.remove(id);
+                                this.probe_failed.remove(id);
+                                this.pages_failed.remove(id);
+                            }
+                            // An open info panel shows an edited file's details
+                            // anew (they may have been what changed).
+                            let edited =
+                                |i: usize| this.lib.entries.get(i).is_some_and(|e| total.changed_ids.contains(&e.id));
+                            let stale: Vec<usize> = (0..this.panes.len())
+                                .filter(|&ix| this.panes[ix].info.as_ref().is_some_and(|(i, _)| edited(*i)))
+                                .collect();
+                            for ix in stale {
+                                this.panes[ix].info = None;
+                                if this.show_info {
+                                    this.read_info(ix, cx);
+                                }
+                            }
+                            if this.browse_info.as_ref().is_some_and(|(id, _, _)| {
+                                total.changed_ids.contains(id) || total.replaced_ids.contains(id)
+                            }) {
+                                this.browse_info = None;
+                                this.browse_info_reading = None;
+                                if this.inspector_visible {
+                                    this.read_browse_info(cx);
+                                }
+                            }
+                            // A folder that just went missing or unreadable says
+                            // so, in place of the count of files gone.
+                            let new_issue = this.lib.sources.iter().find_map(|s| {
+                                let issue = *issues.get(&s.id)?;
+                                (this.lib.source_issues.get(&s.id) != Some(&issue))
+                                    .then(|| issue.note(crate::grid::source_name(s)))
+                            });
+                            // A folder gone took its watch with it. It is
+                            // watched and read again once it is back.
+                            if let Some(w) = &this.watch {
+                                for s in &this.lib.sources {
+                                    if issues.get(&s.id) == Some(&SourceIssue::Missing) {
+                                        w.lost(&s.path);
+                                    }
+                                }
+                            }
+                            this.lib.source_issues = issues;
+                            if let Some(e) = failed {
+                                // Over the count of files, which would hide it.
+                                this.sync_note = error(e);
+                            } else if let Some(note) = new_issue {
+                                this.flash_note(note, cx);
+                            } else if total.added + total.missing > 0 {
+                                let note = i18n::tf(
+                                    "status.rescan",
+                                    &[("added", total.added.to_string()), ("gone", total.missing.to_string())],
+                                );
+                                this.flash_note(note, cx);
+                            }
+                            // The sources changed while this ran (a folder added
+                            // or taken out): the queued rescan reads them again.
+                            // Otherwise what this one found shows now, even with
+                            // another queued: in a library files keep coming
+                            // into, every scan has the next one queued.
+                            let same_sources = this.lib.sources.len() == scanned.len()
+                                && this
+                                    .lib
+                                    .sources
+                                    .iter()
+                                    .zip(&scanned)
+                                    .all(|(s, (id, path))| s.id == *id && s.path == *path);
+                            // A file was opened from outside while this ran. This
+                            // list lacks its folder, and the next one has it.
+                            if !looked.covers(&this.looked) {
+                                this.index_stale = true;
+                                this.rescan_again = true;
+                            } else if let Some((index, stamp)) = index {
+                                if this.rescan_again && !same_sources {
+                                    this.index_stale = true;
+                                } else {
+                                    this.index_stale = false;
+                                    this.index_stamp = Some(stamp);
+                                    let held: Vec<db::Source> = scanned
+                                        .iter()
+                                        .map(|(id, path)| db::Source { id: *id, path: path.clone() })
+                                        .collect();
+                                    this.looked = this.looked.without_held(&held);
+                                    this.replace_library(|lib| lib.set_index(index), cx);
                                 }
                             }
                         }
-                        this.lib.source_issues = issues;
-                        if let Some(e) = failed {
-                            // Over the count of files, which would hide it.
-                            this.sync_note = error(e);
-                        } else if let Some(note) = new_issue {
-                            this.flash_note(note, cx);
-                        } else if total.added + total.missing > 0 {
-                            let note = i18n::tf(
-                                "status.rescan",
-                                &[("added", total.added.to_string()), ("gone", total.missing.to_string())],
-                            );
-                            this.flash_note(note, cx);
-                        }
-                        // The sources changed while this ran (a folder added
-                        // or taken out): the queued rescan reads them again.
-                        // Otherwise what this one found shows now, even with
-                        // another queued: in a library files keep coming
-                        // into, every scan has the next one queued.
-                        let same_sources = this.lib.sources.len() == scanned.len()
-                            && this
-                                .lib
-                                .sources
-                                .iter()
-                                .zip(&scanned)
-                                .all(|(s, (id, path))| s.id == *id && s.path == *path);
-                        // A file was opened from outside while this ran. This
-                        // list lacks its folder, and the next one has it.
-                        if !looked.covers(&this.looked) {
+                        Err(e) => {
+                            // Folders read before it failed are saved: the next
+                            // rescan finds nothing new in them, so it reads the
+                            // whole list again.
                             this.index_stale = true;
-                            this.rescan_again = true;
-                        } else if let Some((index, stamp)) = index {
-                            if this.rescan_again && !same_sources {
-                                this.index_stale = true;
-                            } else {
-                                this.index_stale = false;
-                                this.index_stamp = Some(stamp);
-                                let held: Vec<db::Source> = scanned
-                                    .iter()
-                                    .map(|(id, path)| db::Source { id: *id, path: path.clone() })
-                                    .collect();
-                                this.looked = this.looked.without_held(&held);
-                                this.replace_library(|lib| lib.set_index(index), cx);
-                            }
+                            this.sync_note = error(e);
                         }
                     }
-                    Err(e) => {
-                        // Folders read before it failed are saved: the next
-                        // rescan finds nothing new in them, so it reads the
-                        // whole list again.
-                        this.index_stale = true;
-                        this.sync_note = error(e);
+                    if std::mem::take(&mut this.rescan_again) {
+                        this.rescan(cx);
                     }
-                }
-                if std::mem::take(&mut this.rescan_again) {
-                    this.rescan(cx);
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         })
         .detach();
     }
@@ -534,6 +552,8 @@ impl Rosier {
         let gone = self.moving_tiles.remap(to);
         drop_images(gone, cx);
         self.selected = self.selected.and_then(|i| self.lib.moved(&old, i));
+        self.selected_set = self.selected_set.iter().filter_map(|&i| self.lib.moved(&old, i)).collect();
+        self.selection_anchor = self.selection_anchor.and_then(|i| self.lib.moved(&old, i));
         let found = self.open_when_found.as_ref().and_then(|(f, ix)| Some((self.lib.find(f)?, *ix)));
         let showed_something = old_current.iter().any(Option::is_some);
         for (ix, ((current, kept), wanted)) in old_current.into_iter().zip(kept).zip(old_wanted).enumerate() {
@@ -628,6 +648,9 @@ impl Rosier {
             self.read_prompts(cx);
             self.read_shapes(cx);
             self.read_new_folder_colors(cx);
+            if self.filter.has_node_rules() {
+                self.refresh_node_matches(cx);
+            }
         }
         if let Some((i, ix)) = found {
             self.open_when_found = None;
