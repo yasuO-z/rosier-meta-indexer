@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS book_layout (
     path BLOB PRIMARY KEY,
     bits INTEGER NOT NULL
 );
+-- Whether a book's pages show without their margins, where the user said so for
+-- that book. The others follow the setting.
+CREATE TABLE IF NOT EXISTS book_crop (
+    path BLOB PRIMARY KEY,
+    crop INTEGER NOT NULL
+);
 -- Pictures the user turned, in quarter turns clockwise (1 to 3).
 CREATE TABLE IF NOT EXISTS turn (
     path    BLOB PRIMARY KEY,
@@ -516,6 +522,13 @@ pub fn add_source_in(conn: &Connection, path: &Path, private: bool) -> Result<()
     // Keep item ids: favorites, ratings and playback history refer to them.
     for child in existing.iter().filter(|s| s.path.starts_with(&path)) {
         tx.execute("UPDATE item SET source_id = ?1 WHERE source_id = ?2", params![parent, child.id])?;
+        // A drive that is out now, with its files kept for when it is back, is
+        // known by where it was mounted. The child itself may be such a place.
+        tx.execute("UPDATE drive SET source_id = ?1 WHERE source_id = ?2", params![parent, child.id])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO drive (source_id, path) SELECT ?1, path FROM source WHERE id = ?2 AND mounted != 0",
+            params![parent, child.id],
+        )?;
         tx.execute("DELETE FROM source WHERE id = ?1", [child.id])?;
     }
     tx.commit()?;
@@ -574,7 +587,8 @@ impl Marked {
     }
 }
 
-/// Those with stars, favorites, hidden files, manual NSFW/SFW marks, custom tags, turns and bookmarks.
+/// Those with stars, favorites, hidden files, manual NSFW/SFW marks, custom
+/// tags, turns, bookmarks and margins cropped.
 pub fn marked(conn: &Connection) -> Result<Marked> {
     let mut ids = hidden_items(conn)?;
     ids.extend(favorites(conn)?);
@@ -587,7 +601,8 @@ pub fn marked(conn: &Connection) -> Result<Marked> {
     for row in st.query_map([], |r| r.get::<_, i64>(0))? {
         ids.insert(row?);
     }
-    Ok(Marked { ids, paths: turns(conn)?.into_keys().chain(bookmarks(conn)?.into_keys()).collect() })
+    let paths = turns(conn)?.into_keys().chain(bookmarks(conn)?.into_keys()).chain(crops(conn)?.into_keys()).collect();
+    Ok(Marked { ids, paths })
 }
 
 /// Sums over the files in the index. They differ once a file was added,
@@ -688,6 +703,22 @@ pub fn set_layout(conn: &Connection, path: &Path, bits: Option<i64>) -> Result<(
         )?,
         None => conn.execute("DELETE FROM book_layout WHERE path = ?1", [path_blob(path)])?,
     };
+    Ok(())
+}
+
+/// The books whose margins the user had cropped (true) or kept, each for
+/// itself.
+pub fn crops(conn: &Connection) -> Result<HashMap<PathBuf, bool>> {
+    let mut st = conn.prepare("SELECT path, crop FROM book_crop")?;
+    let rows = st.query_map([], |r| Ok((blob_path(r.get(0)?), r.get::<_, i64>(1)? != 0)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn set_crop(conn: &Connection, path: &Path, crop: bool) -> Result<()> {
+    conn.execute(
+        "INSERT INTO book_crop (path, crop) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET crop = excluded.crop",
+        params![path_blob(path), i64::from(crop)],
+    )?;
     Ok(())
 }
 
@@ -1883,7 +1914,14 @@ pub fn remove_source(conn: &Connection, id: i64) -> Result<Vec<Entry>> {
         .prepare("SELECT id, path, kind, size, mtime, mtime_ns FROM item WHERE source_id = ?1")?
         .query_map([id], entry_row)?
         .collect::<rusqlite::Result<_>>()?;
-    forget_source(conn, &blob_path(path))?;
+    let path = blob_path(path);
+    all_or_nothing(conn, || {
+        // Added in private mode, it leaves nothing: once it is out, no start
+        // knows any more that there is something to forget.
+        let private = is_private(conn, id);
+        forget_source(conn, &path)?;
+        if private { forget_kept_by_path(conn, &path) } else { Ok(()) }
+    })?;
     Ok(files)
 }
 
@@ -1925,11 +1963,16 @@ pub fn forget_private_source(conn: &Connection, path: &Path) -> Result<()> {
             return Ok(());
         }
         forget_source(conn, path)?;
-        for table in ["turn", "bookmark", "book_layout", "book_shift"] {
-            delete_in(conn, table, path)?;
-        }
-        Ok(())
+        forget_kept_by_path(conn, path)
     })
+}
+
+/// Deletes what is kept by path of the folder at `path` and of all in it.
+fn forget_kept_by_path(conn: &Connection, path: &Path) -> Result<()> {
+    for table in ["turn", "bookmark", "book_layout", "book_shift", "book_crop"] {
+        delete_in(conn, table, path)?;
+    }
+    Ok(())
 }
 
 /// Deletes what `table` keeps for the folder at `path` and for all in it,
@@ -1999,7 +2042,7 @@ mod tests {
 
     #[test]
     fn the_database_lives_in_a_rosier_folder() {
-        assert!(crate::dirs::rosier_data().join("rosier.db").ends_with("rosier/rosier.db"));
+        assert!(crate::dirs::rosier_data().join("rosier.db").ends_with("rosier-meta-indexer/rosier.db"));
     }
 
     #[test]
@@ -2219,9 +2262,27 @@ mod tests {
         let beside = stored.with_file_name("secrets");
         for p in [&stored, &stored.join("a.cbz"), &beside] {
             set_layout(&c, p, Some(1)).unwrap();
+            set_crop(&c, p, true).unwrap();
         }
         forget_private_sources(&c).unwrap();
-        assert_eq!(layouts(&c).unwrap().into_keys().collect::<Vec<_>>(), vec![beside]);
+        assert_eq!(layouts(&c).unwrap().into_keys().collect::<Vec<_>>(), vec![beside.clone()]);
+        assert_eq!(crops(&c).unwrap().into_keys().collect::<Vec<_>>(), vec![beside]);
+    }
+
+    /// Taken out of the library by hand, a private folder leaves nothing either.
+    /// One of the library's keeps the views for when it is added again.
+    #[test]
+    fn a_private_folder_taken_out_by_hand_leaves_nothing() {
+        for private in [true, false] {
+            let (d, c) = tmpdb();
+            let folder = d.0.join("secret");
+            std::fs::create_dir_all(&folder).unwrap();
+            add_source_in(&c, &folder, private).unwrap();
+            let src = sources(&c).unwrap().remove(0);
+            set_crop(&c, &src.path.join("a.cbz"), true).unwrap();
+            remove_source(&c, src.id).unwrap();
+            assert_eq!(crops(&c).unwrap().is_empty(), private);
+        }
     }
 
     /// Forgetting a private folder that fails halfway is tried again at the

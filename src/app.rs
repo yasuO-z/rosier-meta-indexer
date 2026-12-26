@@ -21,6 +21,7 @@ mod library;
 mod marks;
 mod menus;
 mod models;
+mod names;
 mod page_thumbs;
 mod presses;
 mod readers;
@@ -39,7 +40,7 @@ pub(crate) use recent::{Fan, RecentRow};
 
 pub(crate) use folder_colors::FolderMenu;
 
-use crate::library::{KindFilter, Library, Scope, SortBy, Subfolders};
+use crate::library::{KindFilter, Library, Orientation, Scope, SortBy, Subfolders};
 use crate::media::Kind;
 use crate::pane::{Pane, PaneSource, Rng};
 use crate::render_images::{swap_image, to_render_image};
@@ -251,6 +252,8 @@ pub(crate) enum Mark {
     Shift(PathBuf, crate::library::BookShift),
     /// The book view of a folder or book (None: one item at a time).
     Layout(PathBuf, Option<i64>),
+    /// Whether the margins of a book are cropped.
+    Crop(PathBuf, bool),
     /// A folder or book opened, and when in ms since 1970 (None: taken off the
     /// list).
     Recent(PathBuf, Option<i64>),
@@ -305,6 +308,24 @@ pub struct Rosier {
     // Browse.
     pub(crate) scope: Scope,
     pub(crate) kind: KindFilter,
+    pub(crate) orientation: Orientation,
+    /// The counts of the sidebar while an orientation is chosen.
+    pub(crate) narrowed: Option<crate::library::Narrowed>,
+    /// How many files' shapes are still to be read for it.
+    pub(crate) reading_sizes: Option<usize>,
+    /// The kind of file they are read of, and what stops the reading.
+    size_reader: Option<(KindFilter, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Files whose shape could not be read, as they were then.
+    size_failed: HashMap<i64, crate::media::Version>,
+    /// The counts in `narrowed` are from before a file was marked.
+    pub(crate) narrowed_stale: bool,
+    /// When the files were last listed as shapes came in, and how long to wait
+    /// with the next time.
+    sizes_listed: Option<(std::time::Instant, std::time::Duration)>,
+    /// The menu of the filter buttons that is open.
+    pub(crate) filter_menu: Option<crate::ui_orient_filter::Filter>,
+    /// The pointer is on the filter buttons.
+    pub(crate) over_filters: bool,
     pub(crate) sort: SortBy,
     /// Which way `sort` runs; None for the list's own order.
     pub(crate) sort_dir: Option<crate::library::Dir>,
@@ -488,8 +509,12 @@ pub struct Rosier {
     pub(crate) picking_for: Option<usize>,
 
     pub(crate) thumbs: ThumbCache<Arc<RenderImage>>,
-    /// Those of the filmstrip while the library's are blurred.
+    /// The viewer's own, while the library's are blurred or too small for it.
     pub(crate) strip_thumbs: ThumbCache<Arc<RenderImage>>,
+    /// Whether the viewer shows `strip_thumbs`, and their size (see
+    /// `settle_viewer_thumbs`).
+    pub(crate) viewer_apart: bool,
+    pub(crate) viewer_side: u32,
     /// The pages in the filmstrip of the book on screen.
     pub(crate) page_thumbs: page_thumbs::PageThumbs,
     /// What the workers were last asked for, so the log says each change once
@@ -537,6 +562,8 @@ pub struct Rosier {
     /// Folders a drop added to the library in private mode, forgotten when
     /// rosier quits.
     private_sources: Vec<PathBuf>,
+    /// Set once they are forgotten, as rosier quits.
+    private_forgotten: bool,
     /// The pane under the pointer. The controls and the cursor hide when
     /// `pointer_moved_at` is `CONTROLS_IDLE` ago.
     pub(crate) hover_pane: Option<usize>,
@@ -683,6 +710,13 @@ pub struct Rosier {
     pub(crate) probing: bool,
     /// Videos whose length could not be read, not tried again this run.
     pub(crate) probe_failed: HashSet<i64>,
+    /// The line of the info panel copied last, its text and when, while it says
+    /// so.
+    pub(crate) copied: Option<(String, String, std::time::Instant)>,
+    /// Pictures that could not be opened for the date they were taken or their
+    /// size, as with their drive out. They are tried again once the library
+    /// changes.
+    pub(crate) unread: HashSet<i64>,
 
     /// The search box over the sidebar, and what it narrows the grid to.
     pub(crate) search: Entity<crate::search::SearchInput>,
@@ -814,6 +848,15 @@ impl Rosier {
             screen: Screen::Browse,
             scope: Scope::All,
             kind: KindFilter::All,
+            orientation: Orientation::All,
+            narrowed: None,
+            reading_sizes: None,
+            sizes_listed: None,
+            size_reader: None,
+            size_failed: HashMap::new(),
+            narrowed_stale: false,
+            filter_menu: None,
+            over_filters: false,
             sort: SortBy::Name,
             sort_dir: None,
             tile_size: theme::TILE_DEFAULT,
@@ -913,6 +956,8 @@ impl Rosier {
             picking_for: None,
             thumbs: ThumbCache::new(),
             strip_thumbs: ThumbCache::apart(),
+            viewer_apart: false,
+            viewer_side: crate::thumb::SQUARE_PX,
             page_thumbs: Default::default(),
             thumbs_asked: Default::default(),
             grid_motion: grid::Motion::default(),
@@ -929,6 +974,7 @@ impl Rosier {
             pip: None,
             pip_opening: false,
             private_sources: Vec::new(),
+            private_forgotten: false,
             hover_pane: None,
             wheel_rest: 0.0,
             loupe: None,
@@ -995,6 +1041,8 @@ impl Rosier {
             top_more: false,
             probing: false,
             probe_failed: HashSet::new(),
+            copied: None,
+            unread: HashSet::new(),
             search,
             query: crate::query::Query::default(),
             focus,
@@ -1408,10 +1456,12 @@ impl Rosier {
     /// The writer of the marks does it, after the marks given before. A
     /// bookmark made just before is kept by path, and stayed when it was saved
     /// after the folder went.
+    ///
+    /// The list of them stays, as the session is written once more after this
+    /// and leaves them out.
     pub(crate) fn forget_private_sources(&mut self) {
-        let dirs = std::mem::take(&mut self.private_sources);
-        if !dirs.is_empty() {
-            self.save(Mark::ForgetPrivate(dirs));
+        if !self.private_sources.is_empty() && !std::mem::replace(&mut self.private_forgotten, true) {
+            self.save(Mark::ForgetPrivate(self.private_sources.clone()));
         }
     }
 
@@ -2280,9 +2330,7 @@ impl Render for Rosier {
         // rosier draws its own title bar (see ui::decorations).
         let csd = ui::own_titlebar(window);
         self.titlebar_h = if csd { ui::TITLEBAR_H } else { 0.0 };
-        if (self.screen != Screen::Split || !self.settings.blur_thumbs) && self.strip_thumbs.in_use() {
-            crate::render_images::drop_images(self.strip_thumbs.clear(), cx);
-        }
+        self.settle_viewer_thumbs(window.scale_factor(), cx);
         if self.screen != Screen::Split {
             self.close_recent(cx);
             self.let_go_of_strip();

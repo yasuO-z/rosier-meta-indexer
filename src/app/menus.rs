@@ -67,6 +67,7 @@ impl Rosier {
         self.folder_menu.is_some()
             || self.tag_menu.is_some()
             || self.saved_query_menu.is_some()
+            || self.filter_menu.is_some()
             || self.recent_menu.is_some()
             || self.top_more
             || of_pane
@@ -81,6 +82,7 @@ impl Rosier {
             self.folder_menu = None;
             self.tag_menu = None;
             self.saved_query_menu = None;
+            self.filter_menu = None;
         }
         if self.screen != Screen::Split {
             self.pane_menu = None;
@@ -101,6 +103,7 @@ impl Rosier {
         self.folder_menu = None;
         self.tag_menu = None;
         self.saved_query_menu = None;
+        self.filter_menu = None;
         self.recent_menu = None;
         self.layout_open = false;
         self.pane_menu = None;

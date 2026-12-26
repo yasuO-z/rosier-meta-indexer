@@ -13,7 +13,7 @@ use crate::assets::Icon;
 use crate::folder_colors::Color;
 use crate::i18n::clock;
 use crate::i18n::{human_size, t, tf, thousands};
-use crate::library::{KindFilter, Scope, SortBy, Subfolders};
+use crate::library::{Scope, SortBy, Subfolders};
 use crate::media::Kind;
 use crate::ui::{DrawnAs, button, glass, glass_sheen, icon, segment, segmented};
 use crate::ui_scrollbar::Bar;
@@ -32,6 +32,18 @@ fn color_dots(colors: &[Color]) -> Div {
         div().size(px(8.0)).rounded_full().bg(theme::folder_color(color)).when(k > 0, |dot| dot.ml(px(-3.0)))
     });
     div().flex_none().flex().flex_row().children(dots)
+}
+
+/// The name of a folder in its row. With an `alias`, that is in its place, and
+/// the name shows while the pointer is on the row (`group`).
+fn named(group: Option<&'static str>, name: String, alias: Option<String>) -> Div {
+    let place = div().min_w_0();
+    let (Some(alias), Some(group)) = (alias, group) else { return place.truncate().child(name) };
+    place
+        .flex_grow_1()
+        .relative()
+        .child(div().truncate().group_hover(group, |s| s.opacity(0.0)).child(alias))
+        .child(div().absolute().inset_0().truncate().opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(name))
 }
 
 impl Rosier {
@@ -475,12 +487,15 @@ impl Rosier {
         {
             self.folder_menu = None;
         }
+        if self.narrowed_stale {
+            self.count_narrowed();
+        }
         let folder_menu_open = self.folder_menu.is_some();
         // Rows with a hover action (`group` set) swap their count for the
         // action in the same right-hand spot, so counts stay in one column.
         let item = |id: SharedString,
                     ic: Icon,
-                    label: String,
+                    (label, alias): (String, Option<String>),
                     colors: &[Color],
                     count: usize,
                     active: bool,
@@ -531,15 +546,15 @@ impl Rosier {
                         // the row, so the buttons at its end keep their own
                         // tooltips.
                         .child(match path {
-                            Some(path) => div()
+                            // Not with its name hidden: that shows under the
+                            // pointer, and the folders above stay hidden.
+                            Some(_) if alias.is_some() => named(group, label, alias).into_any_element(),
+                            Some(path) => named(group, label, None)
                                 .id("name")
-                                .min_w_0()
-                                .truncate()
                                 // Not while the folder menu is open: the pointer
                                 // is still on the name, and the tooltip would
                                 // show over the menu.
                                 .when(!folder_menu_open, |name| name.tooltip(crate::ui::tip(path)))
-                                .child(label)
                                 .into_any_element(),
                             None => div().min_w_0().truncate().child(label).into_any_element(),
                         })
@@ -559,15 +574,7 @@ impl Rosier {
         };
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        // "Library" header with the kind filter beside it, as icons. The one
-        // for books shows only in a library that has some, or while it is on.
-        // Four are drawn narrower, about as wide as three, so the header has
-        // the room it had.
-        let books = self.lib.has_books() || self.kind == KindFilter::Books;
-        let kinds =
-            [(KindFilter::All, Icon::Library), (KindFilter::Photos, Icon::Image), (KindFilter::Videos, Icon::Film)]
-                .into_iter()
-                .chain(books.then_some((KindFilter::Books, Icon::Book)));
+        // "Library" header with the filters beside it.
         rows.push(
             div()
                 .flex()
@@ -587,24 +594,7 @@ impl Rosier {
                         .text_color(theme::text_faint())
                         .child(t("side.library")),
                 )
-                .child(segmented().children(kinds.map(|(k, ic)| {
-                    let on = self.kind == k;
-                    segment(SharedString::from(format!("kind-{k:?}")), on)
-                        .tooltip(crate::ui::tip(t(match k {
-                            KindFilter::All => "side.all",
-                            KindFilter::Photos => "tip.photos",
-                            KindFilter::Videos => "tip.videos",
-                            KindFilter::Books => "tip.books",
-                        })))
-                        .h(px(22.0))
-                        .map(|d| if books { d.px_1() } else { d.px_2() })
-                        .child(icon(ic, 14.0, if on { theme::text() } else { theme::text_faint() }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.kind = k;
-                            this.recompute_shown();
-                            cx.notify();
-                        }))
-                })))
+                .child(self.filter_buttons(cx))
                 .into_any_element(),
         );
         let mut cursor_row = None;
@@ -615,7 +605,7 @@ impl Rosier {
                 cursor_row = Some(rows.len());
             }
             rows.push(
-                item(id.into(), ic, t(label).into(), &[], n, on, 0.0, None, None)
+                item(id.into(), ic, (t(label).into(), None), &[], n, on, 0.0, None, None)
                     .when(cursor, |d| d.border_color(theme::accent()))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope.clone(), cx)))
                     .into_any_element(),
@@ -634,9 +624,12 @@ impl Rosier {
                 item(
                     format!("side-src-{si}").into(),
                     Icon::Folder,
-                    grid::source_name(src),
+                    (grid::source_name(src), self.row_alias(si, None)),
                     self.lib.colors_of(&src.path),
-                    self.lib.source_counts.get(si).map_or(0, |c| c.of(self.kind)),
+                    match &self.narrowed {
+                        Some(n) => n.source(si),
+                        None => self.lib.source_counts.get(si).map_or(0, |c| c.of(self.kind)),
+                    },
                     active,
                     0.0,
                     Some("side-src"),
@@ -712,9 +705,9 @@ impl Rosier {
                     item(
                         format!("side-f-{si}-{fi}").into(),
                         Icon::Folder,
-                        f.name.clone(),
+                        (f.name.clone(), self.row_alias(si, Some(fi))),
                         self.lib.colors_of(&f.path),
-                        f.count.of(self.kind),
+                        self.narrowed.as_ref().map_or_else(|| f.count.of(self.kind), |n| n.folder(&f.path)),
                         active,
                         indent,
                         Some("side-sub"),
@@ -1022,7 +1015,7 @@ impl Rosier {
                         .text_xs()
                         .text_color(theme::text_faint())
                         .child(icon(Icon::Folder, 14.0, theme::text_faint()))
-                        .child(div().flex_grow_1().truncate().line_through().child(name))
+                        .child(named(Some("side-hidden"), name, self.folder_alias(x)).flex_grow_1().line_through())
                         .child(
                             crate::ui::identified(("side-show", k))
                                 .flex_none()
@@ -1142,7 +1135,12 @@ impl Rosier {
             Scope::Continue => vec![(t("side.continue").into(), None)],
             Scope::Hidden => vec![(t("side.hidden_files").into(), None)],
             Scope::Folder(p) => {
-                grid::folder_crumbs(p, &self.lib.sources).into_iter().map(|(name, path)| (name, Some(path))).collect()
+                // By number, only those the sidebar numbers: one it leaves out,
+                // as it holds nothing but the next, has none.
+                let crumbs = grid::folder_crumbs(p, &self.lib.sources).into_iter();
+                let crumbs =
+                    crumbs.filter(|(_, path)| path == p || !self.settings.hide_folder_names || self.numbered(path));
+                crumbs.map(|(name, path)| (self.folder_alias(&path).unwrap_or(name), Some(path))).collect()
             }
         };
         let last = crumbs.len().saturating_sub(1);
@@ -1517,8 +1515,8 @@ impl Rosier {
         // The selected file, so the keys need no pointer to say what is
         // selected (the tile shows its name only on hover).
         if let Some(e) = self.selected.filter(|i| self.shown.contains(i)).and_then(|i| self.lib.entries.get(i)) {
-            let name = e.path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
-            meta.push(format!("{name} ({})", human_size(e.size)));
+            let size = human_size(e.size);
+            meta.push(self.file_name(e).map_or_else(|| size.clone(), |name| format!("{name} ({size})")));
         }
         // Folders being read: added ones show up as they are found.
         if self.indexing && self.loaded {
@@ -1526,6 +1524,9 @@ impl Rosier {
         }
         if let Some(n) = self.reading_prompts.filter(|&n| n > 0) {
             meta.push(tf("status.prompts", &[("n", crate::i18n::thousands(n))]));
+        }
+        if let Some(n) = self.reading_sizes.filter(|_| self.orientation != crate::library::Orientation::All) {
+            meta.push(tf("status.shapes", &[("n", crate::i18n::thousands(n))]));
         }
         if self.thumbs.pending > 0 {
             meta.push(tf("status.thumbs", &[("n", self.thumbs.pending.to_string())]));
@@ -1613,7 +1614,7 @@ impl Rosier {
             }
             None => div().into_any_element(),
         };
-        let name = entry.path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
+        let name = self.file_name(entry);
         let info = div()
             .absolute()
             .bottom_0()
@@ -1621,6 +1622,8 @@ impl Rosier {
             .w_full()
             .px_2()
             .py_2()
+            // As dark behind the size alone as behind both lines.
+            .when(name.is_none(), |d| d.pt(px(24.0)))
             .bg(gpui::linear_gradient(
                 0.0,
                 gpui::linear_color_stop(gpui::rgba(0x000000d0), 0.0),
@@ -1630,7 +1633,7 @@ impl Rosier {
             .text_color(gpui::white())
             .opacity(0.0)
             .group_hover("tile", |s| s.opacity(1.0))
-            .child(div().truncate().child(name))
+            .children(name.map(|name| div().truncate().child(name)))
             .child(div().text_color(gpui::rgba(0xffffffb0)).child(human_size(entry.size)));
         // Videos show their length and books their page count once known;
         // how far a video was watched runs along the bottom edge.

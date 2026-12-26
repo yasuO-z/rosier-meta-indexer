@@ -45,7 +45,7 @@ pub(crate) fn cannot_open(path: &Path) -> PaneError {
 }
 
 /// How long a step by hand shows where it landed.
-const NOTE_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
+pub(crate) const NOTE_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Long side to decode a picture at for pane `p`, which is that of the pane in
 /// pixels.
@@ -695,6 +695,9 @@ impl Rosier {
         if crate::optrace::no_prefetch() {
             return;
         }
+        if self.settings.save_memory {
+            return;
+        }
         let pane = &mut self.panes[ix];
         let Some(next) = pane.peek(&mut self.rng).and_then(|p| pane.items.get(p).copied()) else { return };
         let long = view_long(pane);
@@ -721,6 +724,7 @@ impl Rosier {
                 }
                 // The pane may have moved (1 pane kept from a split): found by generation.
                 if let (Ok(mut r), Some(ix)) = (res, this.pane_of(generation))
+                    && !this.settings.save_memory
                     && this.panes[ix].current().and_then(|i| this.lib.path(i)) == current.as_deref()
                     // Written over meanwhile, it is not what the file holds.
                     && let Some(next) = this.lib.unchanged(&entry).filter(|i| this.panes[ix].items.contains(i))
@@ -769,8 +773,12 @@ impl Rosier {
         let q = crate::turn::turn(&entry.path, quarters);
         self.save(crate::app::Mark::Turn(entry.path.clone(), q));
         crate::thumb::forget(&entry);
-        // A quarter turn swaps its sides in the justified grid.
+        // A quarter turn swaps its sides in the justified grid, and what the
+        // orientation filter makes of it.
         self.rows_dirty = true;
+        if self.orientation != crate::library::Orientation::All {
+            self.reshow();
+        }
         for cache in [&mut self.thumbs, &mut self.strip_thumbs] {
             drop_images(cache.remap(|k| (k != i).then_some(k)), cx);
         }
@@ -963,7 +971,7 @@ impl Rosier {
         let entry = self.lib.entries[i].clone();
         // In book view the pages on screen are decoded again, side by side.
         let pages = self.book_view(ix);
-        let crop = self.crop_margins;
+        let crop = self.crops(ix);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1028,9 +1036,12 @@ impl Rosier {
         let volume_round = self.panes[ix].went_round.take();
         let p = &self.panes[ix];
         // A step forward that ends where it began went round too: the only
-        // item of its list (a folder with one video) comes back to itself.
-        let wrapped = volume_round
-            .map_or(delta > 0 && (p.pos < before || (p.pos == before && p.page <= before_page)), |r| r && delta > 0);
+        // item of its list (a folder with one video) comes back to itself. One
+        // further down the same tall page did not.
+        let wrapped = volume_round.map_or(
+            delta > 0 && (p.pos < before || (p.pos == before && (p.page, p.scroll) <= (before_page, before_scroll))),
+            |r| r && delta > 0,
+        );
         if !by_hand && wrapped && p.stop_at_end && !p.shuffle && !p.repeat_one {
             let p = &mut self.panes[ix];
             (p.pos, p.page, p.scroll) = (before, before_page, before_scroll);
@@ -1174,15 +1185,20 @@ impl Rosier {
     }
 
     /// What the title bar says in the viewer, which is the name of the file in
-    /// the chosen pane, and its place when there is more than one.
+    /// the chosen pane, and its place when there is more than one. With file names
+    /// hidden it is the place alone.
     pub(crate) fn title(&self) -> Option<(String, Option<String>)> {
         if self.screen != Screen::Split {
             return None;
         }
         let p = self.panes.get(self.focused)?;
-        let name = self.lib.path(p.current()?)?.file_name()?.to_string_lossy().into_owned();
+        let path = self.lib.path(p.current()?)?;
         let n = p.book.as_ref().map_or(p.items.len(), |(_, pages)| pages.len());
-        Some((name, (n > 1).then(|| self.counter(self.focused))))
+        let place = (n > 1).then(|| self.counter(self.focused));
+        match self.file_name_of(path) {
+            Some(name) => Some((name, place)),
+            None => Some((place?, None)),
+        }
     }
 
     fn step_pane(&mut self, ix: usize, delta: isize, cx: &mut Context<Self>) {
@@ -1273,7 +1289,11 @@ impl Rosier {
         p.auto_step = std::mem::take(&mut p.auto_step_next);
         p.glide_stopped = false;
         if self.strip_at(ix).is_some() {
-            self.scroll_strip(ix, if end { f32::MAX } else { f32::MIN }, cx);
+            if end {
+                self.strip_to_end(ix, self.private, cx);
+            } else {
+                self.scroll_strip(ix, f32::MIN, cx);
+            }
             return;
         }
         let p = &self.panes[ix];

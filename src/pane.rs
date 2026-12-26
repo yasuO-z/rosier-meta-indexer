@@ -322,6 +322,9 @@ pub struct Pane {
     /// Pages of the column that could not be read, not tried again while
     /// this item is open.
     pub strip_failed: Vec<PathBuf>,
+    /// Where End took the column. It is not the end any more once a page there
+    /// is read and is taller than was thought.
+    pub sent_to_end: Option<SentToEnd>,
     pub aspects: std::collections::HashMap<PathBuf, f32>,
     /// How much wider (or narrower) than usual the column is made, and for
     /// which book (None: the folder's pictures). Another book starts at the
@@ -391,6 +394,14 @@ fn next_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Where End took a column.
+pub struct SentToEnd {
+    generation: u64,
+    /// The item, the page and how far that is scrolled.
+    place: (usize, usize, f32),
+    private: bool,
 }
 
 impl Pane {
@@ -553,6 +564,7 @@ impl Pane {
             strip: Vec::new(),
             strip_loading: Vec::new(),
             strip_failed: Vec::new(),
+            sent_to_end: None,
             noted_page: None,
             aspects: std::collections::HashMap::new(),
             strip_scale: None,
@@ -791,6 +803,20 @@ impl Pane {
             self.pos = top;
         }
         self.scroll = offset;
+    }
+
+    /// Notes that End took the column where it is now.
+    pub fn note_end(&mut self, private: bool) {
+        let place = (self.pos, self.page, self.scroll);
+        self.sent_to_end = Some(SentToEnd { generation: self.generation, place, private });
+    }
+
+    /// Whether the column is still where End took it, and if so whether that was
+    /// in private mode.
+    pub fn at_end_since(&self) -> Option<bool> {
+        let end = self.sent_to_end.as_ref()?;
+        let here = end.generation == self.generation && end.place == (self.pos, self.page, self.scroll);
+        here.then_some(end.private)
     }
 
     pub fn current(&self) -> Option<usize> {

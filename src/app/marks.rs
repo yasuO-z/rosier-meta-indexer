@@ -78,6 +78,8 @@ impl Rosier {
             return false;
         }
         let saved = std::mem::take(&mut self.watch_unsaved);
+        // Files begun or finished move between the lists the sidebar counts.
+        self.narrowed_stale |= !saved.is_empty();
         // Not finished loses the files seen to their end, and the places in
         // the others change nothing in it.
         let listed = match self.scope {
@@ -183,6 +185,7 @@ impl Rosier {
             self.recompute_keeping_place();
         }
         self.save(Mark::Rating(id, stars));
+        self.narrowed_stale = true;
         cx.notify();
     }
 
@@ -285,6 +288,7 @@ impl Rosier {
                             }
                             Mark::Shift(path, shift) => db::set_shift(c, &path, &shift),
                             Mark::Layout(path, bits) => db::set_layout(c, &path, bits),
+                            Mark::Crop(path, crop) => db::set_crop(c, &path, crop),
                             Mark::Recent(path, at) => db::set_recent(c, &path, at),
                             Mark::ForgetPrivate(dirs) => dirs.iter().try_for_each(|d| db::forget_private_source(c, d)),
                             Mark::ForgetPrompts => db::forget_prompts(c),
@@ -382,7 +386,12 @@ impl Rosier {
     /// Saves `mark`, unless it is about a file or folder only looked at
     /// (opened from outside the library), which leaves nothing behind.
     pub(crate) fn save(&self, mark: Mark) {
-        let held = |p: &std::path::Path| self.lib.sources.iter().any(|s| p.starts_with(&s.path));
+        // A file in a library folder may be only looked at too, as in a hidden
+        // folder there.
+        let held = |p: &std::path::Path| {
+            let visited = self.lib.find(p).is_some_and(|i| !crate::library::kept(self.lib.entries[i].id));
+            !visited && self.lib.sources.iter().any(|s| p.starts_with(&s.path))
+        };
         let keep = match &mark {
             Mark::Rating(id, _)
             | Mark::Favorite(id, _)
@@ -399,9 +408,12 @@ impl Rosier {
             | Mark::SavedQueryUpsert { .. }
             | Mark::SavedQueryRename(..)
             | Mark::SavedQueryDelete(..) => !self.private,
-            Mark::Turn(p, _) | Mark::Bookmarks(p, _) | Mark::Shift(p, _) | Mark::Layout(p, _) | Mark::Recent(p, _) => {
-                held(p)
-            }
+            Mark::Turn(p, _)
+            | Mark::Bookmarks(p, _)
+            | Mark::Shift(p, _)
+            | Mark::Layout(p, _)
+            | Mark::Crop(p, _)
+            | Mark::Recent(p, _) => held(p),
             Mark::ForgetPrivate(_) | Mark::ForgetPrompts => true,
         };
         if keep {
@@ -423,6 +435,7 @@ impl Rosier {
         if self.scope == Scope::Favorites {
             self.recompute_keeping_place();
         }
+        self.narrowed_stale = true;
         if on && crate::library::kept(id) {
             for aside in self.set_aside.values_mut() {
                 aside.made_favorite(i);
@@ -473,6 +486,7 @@ impl Rosier {
                 self.save(Mark::Hidden(raw, on));
             }
         }
+        self.narrowed_stale = true;
         cx.notify();
     }
 

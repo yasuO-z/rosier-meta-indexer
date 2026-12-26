@@ -44,6 +44,12 @@ scenarios:
       - click: [223, 766]
       - move: [700, 772]
       - shot: general
+      # Less memory, then back to how it was.
+      - click: [867, "${middle} + 578"]
+      - move: [700, 772]
+      - shot: memory
+      - click: [602, "${middle} + 578"]
+      - move: [700, 772]
       # Down goes to the next page.
       - key: down
       - shot: viewer
@@ -55,6 +61,11 @@ scenarios:
       - shot: search
       - key: down
       - shot: privacy
+      # The rest of the page, with what names show.
+      - wheel: [700, 600, 10]
+      - move: [700, 772]
+      - wait: {delay: 300ms}
+      - shot: privacy-names
       - key: down
       - shot: support
       - key: down

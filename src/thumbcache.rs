@@ -18,6 +18,8 @@ use crate::thumbpool::Job;
 /// MB it stayed at 500 MB, and paging back up took as long (89 ms against 88),
 /// with the thumbnails let go read back from the disk cache.
 const BUDGET_BYTES: usize = 96 << 20;
+/// The same while memory comes before speed.
+const SMALL_BUDGET_BYTES: usize = 24 << 20;
 
 /// Where the epochs of a cache made by `apart` begin.
 const APART: u64 = 1 << 63;
@@ -44,6 +46,8 @@ pub struct ThumbCache<T> {
     /// Whether new thumbnails go to the disk cache, which they do not in
     /// private mode.
     pub keep: bool,
+    /// Whether it keeps fewer of them, as memory comes before speed.
+    pub small: bool,
     /// What they are blurred to, if they are (see `set_blur_mode`).
     blur: Option<u32>,
     /// What NSFW-flagged tiles are blurred to when `blur` is `None`.
@@ -70,12 +74,16 @@ pub struct ThumbCache<T> {
     pub pending: usize,
     /// Results taken by `finish`, counted so that `ask` changes with each.
     results: u64,
+    /// How many times a blurred one was taken to be drawn.
+    #[cfg(test)]
+    pub blurred_drawn: std::cell::Cell<usize>,
 }
 
 impl<T> ThumbCache<T> {
     pub fn new() -> Self {
         ThumbCache {
             keep: true,
+            small: false,
             blur: None,
             blur_nsfw: None,
             images: HashMap::new(),
@@ -89,6 +97,8 @@ impl<T> ThumbCache<T> {
             epoch: 0,
             pending: 0,
             results: 0,
+            #[cfg(test)]
+            blurred_drawn: std::cell::Cell::default(),
         }
     }
 
@@ -104,6 +114,8 @@ impl<T> ThumbCache<T> {
     }
 
     pub fn get(&self, i: usize) -> Option<&T> {
+        #[cfg(test)]
+        self.blurred_drawn.set(self.blurred_drawn.get() + usize::from(self.blur.is_some()));
         self.images.get(&i)
     }
 
@@ -341,7 +353,7 @@ impl<T> ThumbCache<T> {
         // Fewer kept at least for them too: 96 of the widest at 768 px
         // came to 650 MB.
         let (per, floor) = if self.side & thumb::WHOLE != 0 { (px * px * 8, 48) } else { (px * px * 4, 96) };
-        (BUDGET_BYTES / per).max(floor)
+        if self.small { (SMALL_BUDGET_BYTES / per).max(floor / 4) } else { (BUDGET_BYTES / per).max(floor) }
     }
 
     /// Drops the oldest thumbnails once over budget, but none on screen, and

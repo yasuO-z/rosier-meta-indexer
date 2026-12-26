@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-12-26
 
-Forked from [nao1215/rosier](https://github.com/nao1215/rosier) `v0.22.0` as `rosier-meta-indexer`.
+Forked from [nao1215/rosier](https://github.com/nao1215/rosier) (`v0.22.0` + upstream improvements through `4fd0aac5`) as `rosier-meta-indexer`.
 
 ### Added
 
@@ -20,10 +20,26 @@ Forked from [nao1215/rosier](https://github.com/nao1215/rosier) `v0.22.0` as `ro
 - NSFW management: manual/auto keyword tagging, per-item NSFW blur (across tiles, ambient wash, filmstrip, recent folders, and viewer), and global Hide NSFW filtering.
 - Local model management dialog: folder management with collapsible folder drawer, ComfyUI `extra_model_paths.yaml` import with per-folder checkbox selection, streaming SHA256/AutoV2 hashing, `model:` hash resolution, library usage aggregation, and opt-in Civitai sync (`civitai.com` with `civitai.red` fallback and image/video still thumbnails).
 - Interactive scrollbars on the main screen's left/right panes and inside the Models management dialog.
+- Upstream additions merged: Less memory setting, hide file/folder names on Privacy settings, click-to-copy lines in the info panel, and tall/wide/square orientation filters in the library.
 
 ### Changed
 
-- Removed the upstream Support/Sponsors settings page and Microsoft Store references, updated repository URLs and privacy policy for `yasuO-z/rosier-meta-indexer`, and regenerated bundled third-party licenses.
+- Removed the upstream Support/Sponsors settings page and Microsoft Store references, updated repository URLs, app identifiers (`rosier-meta-indexer`), data directories, and privacy policy for `yasuO-z/rosier-meta-indexer`, and regenerated bundled third-party licenses.
+- Upstream changes merged: combined media kind / orientation filter buttons, per-book Crop margins memory, single-file sequential reading for HDDs, and automatic idle exit for the decoder helper.
+
+### Fixed
+
+- With the library's thumbnails blurred, the folders and books in an empty pane are clear like the filmstrip. They used to be blurred.
+- The filmstrip set to a large size no longer looks soft when the library's tiles are small, or for tall photos when the library shows whole pictures.
+- A star or a favorite is saved right away while rosier waits for a drive that is slow to answer (#378).
+- Stars and favorites on a drive you took out are kept when the folder it was mounted on has files of its own (Linux and macOS).
+- Dates taken are read again once a drive is back. If rosier started without the drive, its photos could stay sorted by the date they were modified.
+- A folder dropped in private mode no longer leaves its path in the saved session. This happened if you opened a photo from it after leaving private mode.
+- A photo you reach in private mode by zooming out in vertical scroll stays out of the saved session too.
+- A photo hidden with Delete is also skipped by a pane that has a comic open, and by a pane that is away while you use fewer panes. Ctrl+Z brings it back there too.
+- End goes to the bottom of a tall last page in vertical scroll at the first press.
+- A slideshow in vertical scroll keeps moving in picture in picture while the main window shows the library.
+- `rosier scan` deletes the old thumbnail of a file that was written over.
 
 ## [0.22.0] - 2026-12-26
 

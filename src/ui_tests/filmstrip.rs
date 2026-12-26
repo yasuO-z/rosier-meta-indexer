@@ -103,6 +103,40 @@ fn the_filmstrip_lets_go_of_the_pointer_when_it_goes(cx: &mut TestAppContext) {
 
 /// Sliding the filmstrip far keeps only the strip's own thumbnails marked as on
 /// screen. The ones slid past may be let go again.
+/// The filmstrip at its largest, over a library of small tiles, has thumbnails
+/// of the size it draws them, blurred library or not. At its usual size it
+/// shows the library's own.
+#[gpui::test]
+fn a_large_filmstrip_does_not_enlarge_small_thumbnails(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    h.update(|r, cx| {
+        r.tile_size = crate::theme::TILE_MIN;
+        r.rows_dirty = true;
+        cx.notify();
+    });
+    h.settle();
+    open_named(&mut h, "img_2.jpg");
+    let i = h.read(|r| r.panes[0].current().unwrap());
+    let side = |h: &mut Harness, size: u8, blur: bool| {
+        h.update(|r, cx| {
+            r.controls_shown = true;
+            (r.settings.filmstrip_size, r.settings.blur_thumbs) = (size, blur);
+            cx.notify();
+        });
+        h.settle();
+        assert!(h.wait_for(|r| r.viewer_thumbs().get(i).map(|_| ())).is_some(), "in the filmstrip");
+        h.read(|r| (crate::thumb::px(r.viewer_thumbs().side()) as i32, r.viewer_apart))
+    };
+    let scale = h.cx.update(|window, _| window.scale_factor());
+    let need = (crate::ui_filmstrip::LARGEST * 1.7 * scale) as i32;
+    for blur in [false, true] {
+        let (px, apart) = side(&mut h, 100, blur);
+        assert!(apart && px >= need, "{px} pixels for {need}, blur {blur}");
+    }
+    let (_, apart) = side(&mut h, 0, false);
+    assert!(!apart || scale > 1.0, "the library's do");
+}
+
 #[gpui::test]
 fn the_filmstrip_keeps_only_its_own_thumbnails_on_screen(cx: &mut TestAppContext) {
     // A folder far longer than the strip.
@@ -169,4 +203,35 @@ fn the_filmstrip_has_the_size_that_is_set(cx: &mut TestAppContext) {
     h.update(|r, _| r.save_session());
     let mut h = h.restart(cx);
     assert_eq!(h.read(|r| (r.settings.filmstrip, r.settings.filmstrip_size)), (false, 100));
+}
+
+/// Over a library of whole pictures in rows, a tall picture's thumbnail is far
+/// narrower than high. The filmstrip draws the middle square of it, so it has
+/// thumbnails of its own that are wide enough.
+#[gpui::test]
+fn a_large_filmstrip_does_not_enlarge_a_tall_thumbnail(cx: &mut TestAppContext) {
+    let dir = TempDir::new("tall-strip");
+    let src = dir.0.join("Pictures");
+    for k in 0..3u8 {
+        picture(&src.join(format!("p{k}.jpg")), 600, 1800, k * 40);
+    }
+    let mut h = Harness::open_in(cx, dir, vec![src]);
+    h.update(|r, cx| {
+        r.tile_size = 200.0;
+        r.justified = true;
+        r.settings.filmstrip_size = 100;
+        r.rows_dirty = true;
+        cx.notify();
+    });
+    open_named(&mut h, "p1.jpg");
+    let i = h.read(|r| r.panes[0].current().unwrap());
+    h.update(|r, cx| {
+        r.controls_shown = true;
+        cx.notify();
+    });
+    let size = h.wait_for(|r| r.viewer_thumbs().get(i).map(|t| t.size(0))).unwrap();
+    let scale = h.cx.update(|window, _| window.scale_factor());
+    let need = ((crate::ui_filmstrip::LARGEST * 1.7 + 4.0) * scale) as i32;
+    let short = i32::from(size.width).min(i32::from(size.height));
+    assert!(short >= need, "{short} pixels for {need}");
 }

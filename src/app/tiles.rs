@@ -33,6 +33,12 @@ impl Rosier {
         self.recompute_shown();
     }
 
+    /// Counts the sidebar's files under the orientation filter anew.
+    pub(crate) fn count_narrowed(&mut self) {
+        self.narrowed = self.lib.narrowed(self.kind, self.orientation);
+        self.narrowed_stale = false;
+    }
+
     /// Recomputes which files the grid shows from scope, kind and sort.
     pub(crate) fn recompute_shown(&mut self) {
         #[cfg(test)]
@@ -47,7 +53,9 @@ impl Rosier {
             tag_mode: self.tag_mode,
             node_matches: self.node_matches.as_ref(),
         };
-        self.shown = self.lib.shown_matching_filtered(scope, subfolders, self.kind, self.sort, self.sort_dir, vf);
+        let filter = (self.kind, self.orientation);
+        self.shown = self.lib.shown_matching_filtered(scope, subfolders, filter, self.sort, self.sort_dir, vf);
+        self.count_narrowed();
         self.stacks = crate::stacks::fold(&self.lib, &mut self.shown, &self.settings);
         if !self.selected_set.is_empty() {
             let visible: std::collections::HashSet<usize> = self.shown.iter().copied().collect();
@@ -333,6 +341,70 @@ impl Rosier {
         self.pool.set_wanted(jobs);
     }
 
+    /// Settles for this frame which thumbnails the viewer shows, in the
+    /// filmstrip and in the row of an empty pane, on a screen of this `scale`.
+    ///
+    /// They are the library's, unless those are blurred or smaller than the
+    /// filmstrip draws them. Then the viewer has its own. A file is open there,
+    /// and the next is picked by them.
+    pub(crate) fn settle_viewer_thumbs(&mut self, scale: f32, cx: &mut Context<Self>) {
+        // It draws the middle square of each, a little larger than its place.
+        let largest = crate::ui_filmstrip::LARGEST * self.settings.filmstrip_scale() + 4.0;
+        let need = if self.settings.filmstrip { largest * scale } else { 0.0 };
+        let side = self.thumbs.side();
+        // A phone's whole picture is about twice as tall as it is wide. Counting
+        // with the few that are taller still, every photo opened from rows of
+        // whole pictures would be read again for the filmstrip at its usual size.
+        let short = thumb::px(side) as f32 / if side & thumb::WHOLE == 0 { 1.0 } else { 2.0 };
+        let small = need > short;
+        self.viewer_side = if small { thumb::side_for(need) } else { side };
+        self.viewer_apart = self.screen == super::Screen::Split && (small || self.settings.blur_thumbs);
+        if !self.viewer_apart && self.strip_thumbs.in_use() {
+            drop_images(self.strip_thumbs.clear(), cx);
+        }
+    }
+
+    pub(crate) fn viewer_thumbs(&self) -> &crate::thumbcache::ThumbCache<Arc<RenderImage>> {
+        if self.viewer_apart { &self.strip_thumbs } else { &self.thumbs }
+    }
+
+    pub(crate) fn viewer_thumbs_mut(&mut self) -> &mut crate::thumbcache::ThumbCache<Arc<RenderImage>> {
+        if self.viewer_apart { &mut self.strip_thumbs } else { &mut self.thumbs }
+    }
+
+    /// Starts a frame of them.
+    pub(crate) fn begin_viewer_thumbs(&mut self, cx: &mut Context<Self>) {
+        self.thumbs.begin_frame();
+        if self.viewer_apart {
+            drop_images(self.strip_thumbs.set_side(self.viewer_side), cx);
+            self.strip_thumbs.begin_frame();
+        }
+    }
+
+    /// Has everything that holds memory to be fast hold less of it, or as much
+    /// as it likes, by the setting.
+    ///
+    /// Pictures and pages are then decoded when they are gone to and not
+    /// before, fewer thumbnails are kept and made at once, and the helper that
+    /// decodes videos and HEIC ends when it has nothing to do.
+    pub(crate) fn tell_memory(&mut self) {
+        let small = self.settings.save_memory;
+        (self.thumbs.small, self.strip_thumbs.small) = (small, small);
+        self.pool.set_few(small);
+        crate::mpv::keep_none(small);
+    }
+
+    /// Does so once the setting was changed, and writes it down.
+    pub(crate) fn apply_memory(&mut self, cx: &mut Context<Self>) {
+        self.tell_memory();
+        self.take_thumbs(None, cx);
+        for ix in 0..self.panes.len() {
+            self.fill_strip(ix, cx);
+        }
+        self.save_session();
+        cx.notify();
+    }
+
     /// Takes every thumbnail made by now, `first` before them. Returns whether
     /// one of them is used.
     ///
@@ -351,6 +423,9 @@ impl Rosier {
         }
         gone.extend(self.thumbs.evict());
         gone.extend(self.strip_thumbs.evict());
+        if self.settings.save_memory {
+            gone.extend(self.panes.iter_mut().flat_map(crate::pane::Pane::clear_ready));
+        }
         drop_images(gone, cx);
         any
     }

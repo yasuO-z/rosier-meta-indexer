@@ -133,6 +133,7 @@ impl Rosier {
                 let taken = db::taken(&conn)?;
                 let shapes = db::shapes(&conn)?;
                 let layouts = db::layouts(&conn)?;
+                let crops = db::crops(&conn)?;
                 let recent = db::recent(&conn)?;
                 let shifts = db::shifts(&conn)?;
                 let bookmarks = db::bookmarks(&conn)?;
@@ -158,6 +159,7 @@ impl Rosier {
                     taken,
                     shapes,
                     layouts,
+                    crops,
                     recent,
                     shifts,
                     bookmarks,
@@ -378,9 +380,9 @@ impl Rosier {
                             // so, in place of the count of files gone.
                             let new_issue = this.lib.sources.iter().find_map(|s| {
                                 let issue = *issues.get(&s.id)?;
-                                (this.lib.source_issues.get(&s.id) != Some(&issue))
-                                    .then(|| issue.note(crate::grid::source_name(s)))
+                                (this.lib.source_issues.get(&s.id) != Some(&issue)).then(|| (s.clone(), issue))
                             });
+                            let mut unsaid = None;
                             // A folder gone took its watch with it. It is
                             // watched and read again once it is back.
                             if let Some(w) = &this.watch {
@@ -391,11 +393,17 @@ impl Rosier {
                                 }
                             }
                             this.lib.source_issues = issues;
+                            // Readable since, with nothing else about it changed.
+                            if !this.unread.is_empty() {
+                                this.unread.clear();
+                                this.read_taken(cx);
+                                this.read_shapes(cx);
+                            }
                             if let Some(e) = failed {
                                 // Over the count of files, which would hide it.
                                 this.sync_note = error(e);
-                            } else if let Some(note) = new_issue {
-                                this.flash_note(note, cx);
+                            } else if new_issue.is_some() {
+                                unsaid = new_issue;
                             } else if total.added + total.missing > 0 {
                                 let note = i18n::tf(
                                     "status.rescan",
@@ -433,6 +441,11 @@ impl Rosier {
                                     this.looked = this.looked.without_held(&held);
                                     this.replace_library(|lib| lib.set_index(index), cx);
                                 }
+                            }
+                            // With names hidden, by the number it has now.
+                            if let Some((s, issue)) = unsaid {
+                                let name = this.folder_alias(&s.path).unwrap_or_else(|| crate::grid::source_name(&s));
+                                this.flash_note(issue.note(name), cx);
                             }
                         }
                         Err(e) => {
@@ -644,6 +657,7 @@ impl Rosier {
         // rosier was started on.
         if self.loaded {
             self.probe_durations(cx);
+            self.unread.clear();
             self.read_taken(cx);
             self.read_prompts(cx);
             self.read_shapes(cx);

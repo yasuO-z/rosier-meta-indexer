@@ -36,25 +36,45 @@ pub(super) fn probe_with_retry(probe: impl Fn() -> Option<f64>, pause: impl FnOn
     })
 }
 
+/// Lets the thumbnails being made read their files first, when `path` is on a
+/// hard disk.
+///
+/// It gives its thread back while it waits. On a computer with two cores the
+/// stars and favorites are written on one of the same threads.
+async fn after_the_thumbnails(path: &std::path::Path) {
+    if let Some(line) = crate::disk::line_of(path) {
+        line.when_free().await;
+    }
+}
+
 /// Reads a value from each file of `batch` (off the UI thread) and keeps it in
 /// the library database in one transaction. Returns the files with what was
 /// read.
 ///
 /// A value is kept only while the item is still the file read. The background
 /// readers of dates taken and picture sizes use this.
-pub(super) fn read_and_keep<T>(
+pub(super) async fn read_and_keep<T>(
     db_path: &std::path::Path,
     batch: Vec<Entry>,
     read: impl Fn(&Entry) -> T,
     keep: impl Fn(&rusqlite::Connection, &Entry, &T) -> anyhow::Result<bool>,
 ) -> Vec<(Entry, T)> {
-    let values: Vec<(Entry, T)> = batch
-        .into_iter()
-        .map(|e| {
-            let v = read(&e);
-            (e, v)
-        })
-        .collect();
+    let mut values: Vec<(Entry, T)> = Vec::with_capacity(batch.len());
+    for e in batch {
+        after_the_thumbnails(&e.path).await;
+        let v = read(&e);
+        values.push((e, v));
+    }
+    keep_values(db_path, &values, keep);
+    values
+}
+
+/// Keeps `values` with `keep`, one transaction for all.
+fn keep_values<T>(
+    db_path: &std::path::Path,
+    values: &[(Entry, T)],
+    keep: impl Fn(&rusqlite::Connection, &Entry, &T) -> anyhow::Result<bool>,
+) {
     // The lock to write comes first, so that nothing is deleted between what
     // `keep` looks at and what it writes. Without it (another program keeps the
     // database busy) nothing is kept, and it is read again another time.
@@ -67,7 +87,6 @@ pub(super) fn read_and_keep<T>(
         }
         let _ = conn.execute_batch("COMMIT");
     }
-    values
 }
 
 /// Reads the prompts of `batch` for the search, and keeps those of `keep`.
@@ -75,7 +94,7 @@ pub(super) fn read_and_keep<T>(
 /// One of a file that could not be opened is None, and is looked for again
 /// after the next start. None is kept once `wanted` is false: they were deleted
 /// or are being, and a quit does not wait for this.
-fn prompts_of(
+async fn prompts_of(
     db_path: &std::path::Path,
     batch: Vec<Entry>,
     keep: &std::collections::HashSet<i64>,
@@ -90,6 +109,13 @@ fn prompts_of(
             _ => Ok(false),
         },
     )
+    .await
+}
+
+/// What was read of the picture `e`, or `none` where it says nothing. None when
+/// the file cannot be opened, which tells nothing about it.
+fn told<T>(e: &Entry, read: Option<T>, none: T) -> Option<T> {
+    read.or_else(|| std::fs::File::open(&e.path).is_ok().then_some(none))
 }
 
 impl Rosier {
@@ -125,6 +151,7 @@ impl Rosier {
                     loop {
                         let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some(e) = next else { return };
+                        after_the_thumbnails(&e.path).await;
                         let d = probe_with_retry(
                             || {
                                 crate::mpv::probe_duration(&e.path)
@@ -219,7 +246,8 @@ impl Rosier {
         if self.reading_taken {
             return;
         }
-        let todo = self.lib.without_taken();
+        let mut todo = self.lib.without_taken();
+        todo.retain(|e| !self.unread.contains(&e.id));
         if todo.is_empty() {
             return;
         }
@@ -240,9 +268,10 @@ impl Rosier {
                         read_and_keep(
                             &path,
                             batch,
-                            |e| crate::camera::taken(&e.path).unwrap_or(0),
-                            |conn, e, at| db::set_taken_if_unchanged(conn, e, *at),
+                            |e| told(e, crate::camera::taken(&e.path), 0),
+                            |conn, e, at| at.map_or(Ok(false), |at| db::set_taken_if_unchanged(conn, e, at)),
                         )
+                        .await
                     })
                     .await;
                 let alive = this
@@ -250,6 +279,14 @@ impl Rosier {
                         // Read from the file as it was: a scan that found it
                         // edited since has the date read again.
                         for (e, at) in read {
+                            // Written over since, it is read again as it is now.
+                            if this.lib.unchanged_with_id(&e).is_none() {
+                                continue;
+                            }
+                            let Some(at) = at else {
+                                this.unread.insert(e.id);
+                                continue;
+                            };
                             if this.lib.unchanged_with_id(&e).is_some() {
                                 this.lib.taken.insert(e.id, at);
                                 // One without a date changes nothing.
@@ -351,7 +388,7 @@ impl Rosier {
                 let keep_bg = keep.clone();
                 let read = cx
                     .background_executor()
-                    .spawn(async move { prompts_of(&path, batch, &keep_bg, || turns.load(Relaxed) == turn) })
+                    .spawn(async move { prompts_of(&path, batch, &keep_bg, || turns.load(Relaxed) == turn).await })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.prompts_turn.load(Relaxed) != turn {
@@ -858,11 +895,14 @@ impl Rosier {
     /// It does so only while the grid is justified, so the square grid's index
     /// never waits on it. Each batch packs the rows again.
     pub(crate) fn read_shapes(&mut self, cx: &mut Context<Self>) {
-        if self.reading_shapes || !self.justified {
+        let filtered = self.orientation != crate::library::Orientation::All;
+        if self.reading_shapes || !(self.justified || filtered) {
             return;
         }
-        let todo = self.lib.without_shape();
+        let mut todo = self.lib.without_shape();
+        todo.retain(|e| !self.unread.contains(&e.id));
         if todo.is_empty() {
+            self.read_sizes(cx);
             return;
         }
         self.reading_shapes = true;
@@ -883,9 +923,10 @@ impl Rosier {
                         read_and_keep(
                             &path,
                             batch,
-                            |e| thumb::header_shape(e).unwrap_or((0, 0)),
-                            |conn, e, wh| db::set_shape_if_unchanged(conn, e, *wh),
+                            |e| told(e, thumb::header_shape(e), (0, 0)),
+                            |conn, e, wh| wh.map_or(Ok(false), |wh| db::set_shape_if_unchanged(conn, e, wh)),
                         )
+                        .await
                     })
                     .await;
                 let go_on = this
@@ -893,6 +934,10 @@ impl Rosier {
                         let mut moved = false;
                         for (e, wh) in read {
                             let Some(i) = this.lib.unchanged_with_id(&e) else { continue };
+                            let Some(wh) = wh else {
+                                this.unread.insert(e.id);
+                                continue;
+                            };
                             let before = this.lib.shape(i);
                             // A thumbnail may have told it meanwhile.
                             this.lib
@@ -906,6 +951,7 @@ impl Rosier {
                                 .or_insert(wh);
                             moved |= (this.lib.shape(i) - before).abs() > 0.01;
                         }
+                        this.list_sizes(false, cx);
                         // Packed again only when a tile changes shape: a
                         // batch of squares, or of headers that said
                         // nothing, leaves the rows as they are.
@@ -917,7 +963,7 @@ impl Rosier {
                             packed = Instant::now();
                             cx.notify();
                         }
-                        this.justified
+                        this.justified || this.orientation != crate::library::Orientation::All
                     })
                     .unwrap_or(false);
                 if !go_on {
@@ -926,6 +972,7 @@ impl Rosier {
             }
             let _ = this.update(cx, |this, cx| {
                 this.reading_shapes = false;
+                this.list_sizes(true, cx);
                 // Files that arrived while reading get their turn.
                 this.read_shapes(cx);
             });
@@ -972,6 +1019,7 @@ impl Rosier {
                             _ => Ok(false),
                         },
                     )
+                    .await
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -992,6 +1040,136 @@ impl Rosier {
             });
         })
         .detach();
+    }
+
+    /// Reads, for the orientation filter, the shape of the files it could let
+    /// through that no header told it of, videos and books among them. It is
+    /// kept, so each is read once.
+    ///
+    /// Threads of its own do it. Opening a file can take seconds, and what is
+    /// saved as rosier quits waits for the shared ones.
+    pub(crate) fn read_sizes(&mut self, cx: &mut Context<Self>) {
+        // Another filter asks for other files.
+        if let Some((kind, stop)) = &self.size_reader {
+            if *kind == self.kind && self.orientation != crate::library::Orientation::All {
+                return;
+            }
+            stop.store(true, Relaxed);
+            self.size_reader = None;
+            self.reading_sizes = None;
+        }
+        if self.orientation == crate::library::Orientation::All {
+            return;
+        }
+        let mut todo = self.lib.without_size(self.kind);
+        todo.retain(|e| {
+            !self.unread.contains(&e.id) && self.size_failed.get(&e.id).is_none_or(|v| !v.same_as(e.version()))
+        });
+        if todo.is_empty() {
+            return;
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.size_reader = Some((self.kind, stop.clone()));
+        let mut left = todo.len();
+        self.reading_sizes = Some(left);
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(todo)));
+        // What could not be read says whether the file is away.
+        let (tx, rx) = async_channel::unbounded::<(Entry, Result<(u32, u32), bool>)>();
+        for _ in 0..PROBE_WORKERS {
+            let (queue, tx, stop) = (queue.clone(), tx.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some(e) = next else { return };
+                    let wh = thumb::decoded_shape(&e).map_err(|_| std::fs::File::open(&e.path).is_err());
+                    if tx.send_blocking((e, wh)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut values = vec![first];
+                while values.len() < 256
+                    && let Ok(more) = rx.try_recv()
+                {
+                    values.push(more);
+                }
+                left -= values.len();
+                let path = path.clone();
+                let values = cx
+                    .background_executor()
+                    .spawn(async move {
+                        keep_values(&path, &values, |conn, e, wh: &Result<(u32, u32), bool>| {
+                            wh.map_or(Ok(false), |wh| db::set_shape_if_unchanged(conn, e, wh))
+                        });
+                        values
+                    })
+                    .await;
+                let go_on = this.update(cx, |this, cx| {
+                    for (e, wh) in values {
+                        // Written over since, it is read again as it is now.
+                        if this.lib.unchanged_with_id(&e).is_none() {
+                            continue;
+                        }
+                        match wh {
+                            Ok(wh) => _ = this.lib.shapes.insert(e.id, wh),
+                            // Away, it may be back. What cannot be read stays so
+                            // until it changes.
+                            Err(true) => _ = this.unread.insert(e.id),
+                            Err(false) => _ = this.size_failed.insert(e.id, e.version()),
+                        }
+                    }
+                    if stop.load(Relaxed) {
+                        return false;
+                    }
+                    this.reading_sizes = Some(left);
+                    this.list_sizes(false, cx);
+                    cx.notify();
+                    true
+                });
+                if !go_on.unwrap_or(false) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if stop.load(Relaxed) {
+                    return;
+                }
+                this.size_reader = None;
+                this.reading_sizes = None;
+                this.list_sizes(true, cx);
+                // Files that arrived while reading get their turn.
+                this.read_shapes(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Lists again what the orientation filter lets through, as shapes come in,
+    /// at most twice a second but for the last. In a library where that takes long
+    /// it is a tenth of the time at most.
+    pub(crate) fn list_sizes(&mut self, last: bool, cx: &mut Context<Self>) {
+        const EVERY: Duration = Duration::from_millis(500);
+        if self.orientation == crate::library::Orientation::All {
+            return;
+        }
+        if last || self.sizes_listed.is_none_or(|(at, wait)| at.elapsed() >= wait) {
+            let began = Instant::now();
+            // Still on the first file, it stays on the first as others come in
+            // before it. That is where a new list starts.
+            if self.selected == self.shown.first().copied() {
+                self.recompute_shown();
+                self.selected = self.shown.first().copied();
+            } else {
+                self.reshow();
+            }
+            self.sizes_listed = Some((Instant::now(), EVERY.max(began.elapsed() * 9)));
+            cx.notify();
+        }
     }
 }
 
@@ -1270,17 +1448,17 @@ mod tests {
         let entries = db::present_items(&conn).unwrap();
         let keep = entries.iter().map(|e| e.id).collect();
         for (wanted, kept) in [(false, 0), (true, 1)] {
-            let read = prompts_of(&path, entries.clone(), &keep, || wanted);
+            let read = gpui::block_on(prompts_of(&path, entries.clone(), &keep, || wanted));
             assert!(read[0].1.as_deref().is_some_and(|t| t.contains("lighthouse")), "read all the same");
             assert_eq!(db::prompts(&conn).unwrap().len(), kept);
         }
         // Between that look and the write, nobody else deletes.
         db::forget_prompts(&conn).unwrap();
         conn.busy_timeout(std::time::Duration::ZERO).unwrap();
-        prompts_of(&path, entries, &keep, || {
+        gpui::block_on(prompts_of(&path, entries, &keep, || {
             assert!(db::forget_prompts(&conn).is_err(), "it has to wait");
             true
-        });
+        }));
         db::forget_prompts(&conn).unwrap();
         assert!(db::prompts(&conn).unwrap().is_empty());
     }

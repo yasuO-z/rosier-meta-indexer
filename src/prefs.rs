@@ -67,6 +67,8 @@ pub fn clamp_interval(secs: u64) -> Duration {
 pub struct Settings {
     /// rosier starts in the library, also when it was closed in the player.
     pub start_in_library: bool,
+    /// Memory comes before speed (see `Rosier::apply_memory`).
+    pub save_memory: bool,
     /// The wheel over a picture zooms, and with Ctrl it steps. Otherwise the
     /// other way round.
     pub wheel_zooms: bool,
@@ -96,6 +98,10 @@ pub struct Settings {
     pub civitai_sync: bool,
     /// How much, from 0 to 100.
     pub blur_strength: u8,
+    /// File names show only in the info panel.
+    pub hide_file_names: bool,
+    /// Folders have a number for a name.
+    pub hide_folder_names: bool,
     /// Which of rosier's pictures the lock screen shows.
     pub background: Background,
     /// It shows the user's own picture instead.
@@ -119,6 +125,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             start_in_library: false,
+            save_memory: false,
             wheel_zooms: false,
             video_tiles: TileMotion::Pointed,
             book_tiles: TileMotion::Pointed,
@@ -133,6 +140,8 @@ impl Default for Settings {
             auto_tag_nsfw: false,
             civitai_sync: false,
             blur_strength: 50,
+            hide_file_names: false,
+            hide_folder_names: false,
             background: Background::Paper,
             own_background: false,
             magnifier: 50,

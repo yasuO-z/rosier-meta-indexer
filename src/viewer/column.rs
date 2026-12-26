@@ -123,9 +123,58 @@ impl Rosier {
             |r| self.row_height(ix, rows[r], pw * to),
         );
         let top = rows.get(pos.top).copied().unwrap_or(0);
-        self.panes[ix].put_at_top(top, pos.offset);
+        self.move_strip(ix, top, pos.offset, cx);
+    }
+
+    /// Puts page `top` of pane `ix`'s column `offset` pixels above the top of the
+    /// pane.
+    fn move_strip(&mut self, ix: usize, top: usize, offset: f32, cx: &mut Context<Self>) {
+        let before = self.panes[ix].current();
+        self.panes[ix].put_at_top(top, offset);
+        let p = &mut self.panes[ix];
+        // Another picture at the top is one the user went to now: kept out
+        // of the record if that was in private mode (see `load_current`).
+        let another = p.current() != before;
+        if another {
+            p.opened_private = self.private;
+        }
+        // A video or a book among a folder's pictures: shown as itself.
+        if self.strip_at(ix).is_none() {
+            self.load_current(ix, cx);
+            return;
+        }
+        // A folder's column moved on to another picture at the top: the info
+        // panel reads its camera details (a book's pages share the book's).
+        if self.show_info && another {
+            self.read_info(ix, cx);
+        }
         self.fill_strip(ix, cx);
         cx.notify();
+    }
+
+    /// Scrolls pane `ix`'s column to its end, and again once a page there is
+    /// read and is taller than was thought, unless it was scrolled since.
+    /// `private` is the mode End was pressed in.
+    ///
+    /// A short last picture stays at the top below a video or a book, which would
+    /// open in place of the column.
+    pub(crate) fn strip_to_end(&mut self, ix: usize, private: bool, cx: &mut Context<Self>) {
+        let Some((rows, _, _, pw)) = self.strip_rows(ix) else { return };
+        let end = crate::strip::end(rows.len(), self.panes[ix].rect.3, |r| self.row_height(ix, rows[r], pw));
+        let last = rows.len().saturating_sub(1);
+        let opens = |r: &usize| self.panes[ix].book.is_none() && !self.is_picture(ix, rows[*r]);
+        let (top, offset) = (end.top..last).rev().find(opens).map_or((end.top, end.offset), |r| (r + 1, 0.0));
+        let (was, item) = (self.panes[ix].opened_private, self.panes[ix].current());
+        self.move_strip(ix, rows.get(top).copied().unwrap_or(0), offset, cx);
+        let p = &mut self.panes[ix];
+        p.opened_private |= private && (was || p.current() != item);
+        p.note_end(private);
+    }
+
+    /// Whether item `k` of pane `ix` is a picture.
+    fn is_picture(&self, ix: usize, k: usize) -> bool {
+        let item = self.panes[ix].items.get(k).and_then(|&i| self.lib.entries.get(i));
+        item.is_some_and(|e| e.kind == Kind::Image)
     }
 
     /// The height of page `k` when it is `pw` wide, as decoded, or a common
@@ -213,26 +262,7 @@ impl Rosier {
         let pos = crate::strip::Pos { top: row, offset: self.panes[ix].scroll };
         let (pos, stopped) = crate::strip::scroll(pos, dy, rows.len(), h, |r| self.row_height(ix, rows[r], pw));
         let top = rows.get(pos.top).copied().unwrap_or(0);
-        let before = self.panes[ix].current();
-        self.panes[ix].put_at_top(top, pos.offset);
-        let p = &mut self.panes[ix];
-        // Another picture at the top is one the user went to now: kept out
-        // of the record if that was in private mode (see `load_current`).
-        if p.current() != before {
-            p.opened_private = self.private;
-        }
-        // A video or a book among a folder's pictures: shown as itself.
-        if self.strip_at(ix).is_none() {
-            self.load_current(ix, cx);
-            return stopped;
-        }
-        // A folder's column moved on to another picture at the top: the info
-        // panel reads its camera details (a book's pages share the book's).
-        if self.show_info && self.panes[ix].current() != before {
-            self.read_info(ix, cx);
-        }
-        self.fill_strip(ix, cx);
-        cx.notify();
+        self.move_strip(ix, top, pos.offset, cx);
         stopped
     }
 
@@ -246,6 +276,25 @@ impl Rosier {
             && !p.glide_stopped
             && !self.magnified(ix)
             && self.strip_at(ix).is_some()
+    }
+
+    /// Has the columns that glide move on with the next frame of `window`, which
+    /// draws the panes.
+    pub(crate) fn glide_with(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        for ix in 0..self.panes.len() {
+            #[cfg(test)]
+            if self.hold_glides {
+                break;
+            }
+            if self.gliding(ix) {
+                window.request_animation_frame();
+                cx.defer_in(window, move |this, _, cx| {
+                    this.glide_strip(ix, cx);
+                });
+            } else {
+                self.panes[ix].glided_at = None;
+            }
+        }
     }
 
     /// Moves the column on by one frame of a slideshow in vertical scroll.
@@ -293,8 +342,12 @@ impl Rosier {
         let pos = crate::strip::Pos { top: row, offset: self.panes[ix].scroll };
         let last =
             crate::strip::visible(pos, rows.len(), h, |r| self.row_height(ix, rows[r], pw)).last().map_or(row, |v| v.0);
-        let lo = row.saturating_sub(crate::strip::BEHIND);
-        let hi = (last + crate::strip::AHEAD).min(rows.len().saturating_sub(1));
+        // One ahead while memory comes before speed, as a row would come up
+        // empty without it.
+        let (behind, ahead) =
+            if self.settings.save_memory { (0, 1) } else { (crate::strip::BEHIND, crate::strip::AHEAD) };
+        let lo = row.saturating_sub(behind);
+        let hi = (last + ahead).min(rows.len().saturating_sub(1));
         // Nearest first: the top row, the rest on screen, then ahead; the
         // top row's first page in reading order first of all.
         // Each with the width it is drawn at (a wide page in a column of
@@ -424,6 +477,7 @@ impl Rosier {
                         return;
                     };
                     p.error = None;
+                    let end = p.at_end_since();
                     p.aspects.insert(path, page.full.1 as f32 / page.full.0.max(1) as f32);
                     if this.strip_at(ix).is_none() {
                         drop_images(vec![page.image], cx);
@@ -439,6 +493,9 @@ impl Rosier {
                             }
                         }
                         None => strip.push(page),
+                    }
+                    if let Some(private) = end {
+                        this.strip_to_end(ix, private, cx);
                     }
                     this.fill_strip(ix, cx);
                     cx.notify();

@@ -51,6 +51,27 @@ pub(super) fn soft_sample() -> Option<crate::pixels::Bgra> {
     crate::resize::cut(&tiny, all, (whole.width, whole.height), false).ok()
 }
 
+/// Three folders of the sidebar, by their names or by number.
+fn folder_names_drawing(hidden: bool) -> Div {
+    let (w, h) = moving::DRAWING;
+    let [_, side, _] = theme::window_sketch(theme::is_light());
+    let rows = ["2024", "2025", "2026"].into_iter().enumerate().map(|(k, name)| {
+        let name = if hidden { tf("names.folder", &[("n", (k + 1).to_string())]) } else { name.to_string() };
+        let row = div().flex().flex_row().items_center().gap(px(5.0)).h(px(15.0));
+        row.child(icon(Icon::Folder, 11.0, theme::text_faint())).child(name)
+    });
+    let list = div().flex_none().w(px(w)).h(px(h)).px(px(8.0)).rounded(px(4.0)).bg(side).overflow_hidden();
+    let list = list
+        .border_1()
+        .border_color(theme::line())
+        .flex()
+        .flex_col()
+        .justify_center()
+        .text_size(px(10.0))
+        .line_height(px(15.0));
+    list.text_color(theme::text()).children(rows)
+}
+
 impl Rosier {
     pub(super) fn general_page(&self, cx: &mut Context<Self>) -> Div {
         let scheme = self.cards(
@@ -74,12 +95,25 @@ impl Rosier {
             |library, _| if library { self.library_drawing(light) } else { self.viewer_drawing() },
             |this, library, _| this.settings.start_in_library = library,
         );
+        let memory = self.cards(
+            ("settings-memory", self.settings.save_memory),
+            &[(false, t("settings.memory-fast")), (true, t("settings.memory-small"))],
+            false,
+            cx,
+            |small, _| self.memory_drawing(!small),
+            |this, small, cx| {
+                this.settings.save_memory = small;
+                this.apply_memory(cx);
+            },
+        );
         div()
             .child(group(vec![row("settings-row-language", t("settings.language"), None, self.language_choice(cx))]))
             .child(heading(t("settings.scheme")))
             .child(scheme)
             .child(heading(t("settings.start")))
             .child(start)
+            .child(heading(t("settings.memory")))
+            .child(memory)
     }
 
     /// One of the pictures the drawings are made of, over the whole of a box.
@@ -108,6 +142,39 @@ impl Rosier {
         let over = div().absolute().left_0().bottom(px(5.0)).w_full().flex().justify_center().child(pill);
         let window = div().relative().flex_none().w(px(w)).h(px(h)).rounded(px(4.0)).overflow_hidden();
         window.children(self.over_all(0)).child(over)
+    }
+
+    /// A picture with the next one ready behind it, or on its own.
+    fn memory_drawing(&self, ahead: bool) -> Div {
+        let (w, h) = moving::DRAWING;
+        let (pw, ph) = (w * 0.66, h * 0.72);
+        let card = |k: usize, x: f32, y: f32| {
+            let place = div().absolute().left(px(x)).top(px(y)).w(px(pw)).h(px(ph)).rounded(px(4.0));
+            place.overflow_hidden().children(self.over_all(k))
+        };
+        let (far, low) = (w - pw, h - ph);
+        let frame = div().relative().flex_none().w(px(w)).h(px(h));
+        if ahead {
+            let next = card(1, far, 0.0).opacity(0.75);
+            return frame.child(next).child(card(0, 0.0, low));
+        }
+        frame.child(card(0, far / 2.0, low / 2.0))
+    }
+
+    /// A tile under the pointer, with its file's name or without.
+    fn file_name_drawing(&self, hidden: bool) -> Div {
+        let (w, h) = moving::DRAWING;
+        let words = div().absolute().left_0().bottom_0().w_full().px(px(6.0)).pb(px(3.0)).pt(px(8.0));
+        let words = words.text_size(px(9.0)).line_height(px(12.0)).text_color(gpui::white()).text_left();
+        let words = words.bg(gpui::linear_gradient(
+            0.0,
+            gpui::linear_color_stop(gpui::rgba(0x000000d0), 0.0),
+            gpui::linear_color_stop(gpui::rgba(0x00000000), 1.0),
+        ));
+        let words = words.when(!hidden, |d| d.child("IMG_0412.jpg"));
+        let words = words.child(div().text_color(gpui::rgba(0xffffffb0)).child(crate::i18n::human_size(3_400_000)));
+        let tile = div().relative().flex_none().w(px(w)).h(px(h)).rounded(px(4.0)).overflow_hidden();
+        tile.children(self.over_all(0)).child(words)
     }
 
     /// The window in a scheme, or half in each for the system's.
@@ -356,7 +423,7 @@ impl Rosier {
             .child(view)
             .child(heading(t("settings.all-books")))
             .child(group(vec![
-                drawn_row("settings-row-crop", Icon::BookCrop, t("book.crop"), crop),
+                drawn_row("settings-row-crop", Icon::BookCrop, t("settings.crop-others"), crop),
                 drawn_row("settings-row-split", Icon::BookHalves, t("book.split"), split),
                 drawn_row("settings-row-sharp-books", Icon::BookSharp, t("fit.sharp"), sharp),
             ]))
@@ -509,11 +576,36 @@ impl Rosier {
                 key_input,
             ));
         }
+        let shown = [(false, t("names.show")), (true, t("names.hide"))];
+        let files = self.cards(
+            ("settings-file-names", self.settings.hide_file_names),
+            &shown,
+            false,
+            cx,
+            |hidden, _| self.file_name_drawing(hidden),
+            |this, hidden, _| {
+                this.settings.hide_file_names = hidden;
+                // The status bar may still say what was done to a file by name.
+                this.sync_note = None;
+            },
+        );
+        let folders = self.cards(
+            ("settings-folder-names", self.settings.hide_folder_names),
+            &shown,
+            false,
+            cx,
+            |hidden, _| folder_names_drawing(hidden),
+            |this, hidden, _| this.settings.hide_folder_names = hidden,
+        );
         let about = tf("settings.private-about", &[("ctrl", shortcut_key())]);
         div()
             .child(self.lock_settings(cx))
             .child(heading(t("lock.thumbs")))
             .child(group(vec![row("settings-row-blur", t("lock.blur"), Some(t("lock.blur-about").into()), blur)]))
+            .child(heading(t("names.files")))
+            .child(files)
+            .child(heading(t("names.folders")))
+            .child(folders)
             .child(heading(t("settings.nsfw")))
             .child(group(vec![
                 row("settings-row-blur-nsfw", t("settings.blur-nsfw"), None, blur_nsfw),

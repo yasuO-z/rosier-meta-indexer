@@ -669,6 +669,36 @@ fn crop_margins_shows_pages_without_their_border(cx: &mut TestAppContext) {
     assert!(h.read(|r| r.panes[0].zoom) > 7.0);
 }
 
+/// Cropped from its menu, a book stays so when it is opened again, and the next
+/// one is as the settings have it. The setting does not change what was said for
+/// a book.
+#[gpui::test]
+fn crop_margins_is_remembered_for_each_book(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    for name in ["scanned.cbz", "digital.cbz"] {
+        comic(&h._dir.0.join("Pictures/comics").join(name), (0..2).map(|k| png(60, 90, k * 60)));
+    }
+    h.update(|r, cx| r.rescan(cx));
+    let open = |h: &mut Harness, name: &str| {
+        let i = h.wait_for(|r| r.lib.entries.iter().position(|e| e.path.ends_with(name))).unwrap();
+        h.update(|r, cx| r.play_in_pane(0, i, cx));
+        assert!(h.wait_for(|r| r.panes[0].book.as_ref().filter(|b| b.0 == i).map(drop)).is_some());
+        h.read(|r| r.crops(0))
+    };
+    assert!(!open(&mut h, "scanned.cbz"));
+    h.update(|r, cx| r.crop_book(0, cx));
+    assert!(h.read(|r| r.crops(0) && !r.crop_margins), "this book alone");
+    assert!(!open(&mut h, "digital.cbz"));
+    let mut h = h.restart(cx);
+    assert!(open(&mut h, "scanned.cbz") && !open(&mut h, "digital.cbz"), "after a restart too");
+    // Kept whole while the setting crops the others.
+    h.update(|r, cx| r.crop_book(0, cx));
+    h.update(|r, cx| r.crop_book(0, cx));
+    h.update(|r, cx| r.toggle_crop(cx));
+    assert!(!h.read(|r| r.crops(0)));
+    assert!(open(&mut h, "scanned.cbz"));
+}
+
 /// Past the last page of a book comes the next volume of its folder by name,
 /// whatever order the list is in. Past the first page comes the one before.
 #[gpui::test]
@@ -1188,28 +1218,22 @@ fn a_finished_book_has_a_check_that_a_click_takes_off(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let dir = h._dir.0.join("Pictures/comics");
     let png = png(60, 90, 90);
-    // Where the filter for books and the check on the first tile are drawn.
-    // (gpui's debug_bounds is empty in a release build, which the CI tests.)
-    let top = h.read(|r| r.titlebar_h);
-    // The tiles start at the same height with a title bar and without, where
-    // the search box takes a row over them.
-    let (books, check) = (point(px(220.0), px(top + 43.0)), point(px(316.0), px(70.0)));
+    // Where the check on the first tile is drawn. The tiles start at the same
+    // height with a title bar and without, where the search box takes a row over
+    // them.
+    let check = point(px(316.0), px(70.0));
     assert!(!h.read(|r| r.lib.has_books()));
-    h.cx.simulate_click(books, Modifiers::none());
-    h.settle();
-    assert_ne!(h.read(|r| r.kind), KindFilter::Books, "no book, no filter for them");
-    h.update(|r, _| {
-        r.kind = KindFilter::All;
-        r.recompute_shown();
-    });
+    super::pointer::click(&mut h, "filter-kind");
+    assert!(crate::ui::drawn_bounds("filter-kind-3").is_none(), "no book, no filter for them");
+    h.keys("escape");
     std::fs::create_dir_all(&dir).unwrap();
     crate::book::tests::zip_of(&dir.join("a.cbz"), &[("1.png", &png), ("2.png", &png), ("3.png", &png)]);
     h.update(|r, cx| r.rescan(cx));
     let path = dir.canonicalize().unwrap().join("a.cbz");
     let a = h.wait_for(|r| r.lib.find(&path)).unwrap();
     h.settle();
-    h.cx.simulate_click(books, Modifiers::none());
-    h.settle();
+    super::pointer::click(&mut h, "filter-kind");
+    super::pointer::click(&mut h, "filter-kind-3");
     assert_eq!(h.read(|r| (r.kind, r.shown.clone())), (KindFilter::Books, vec![a]));
     // Read to its end, then back to the library.
     h.update(|r, cx| r.play_in_pane(0, a, cx));

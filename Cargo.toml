@@ -130,6 +130,20 @@ wildcard_imports = "warn"
 
 # packaging/linux/rpm.sh: `cargo generate-rpm` packs the files it staged
 # under target/rpmroot.
+# `cargo binstall --git https://github.com/yasuO-z/rosier-meta-indexer rosier-meta-indexer`
+# takes the program from the release. The macOS zip is an app with its libraries
+# beside the program, so there it is built from source.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/rosier-meta-indexer-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "rosier-meta-indexer-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [package.metadata.generate-rpm]
 name = "rosier-meta-indexer"
 summary = "Fast viewer for huge folders of pictures and videos with AI metadata indexing"

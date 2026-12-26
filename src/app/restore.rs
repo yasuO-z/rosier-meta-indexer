@@ -23,17 +23,22 @@ impl Rosier {
                 if p.opened_private || self.looking_at(p) {
                     return None;
                 }
-                Some(PaneState {
-                    source: p.source.clone()?,
-                    file: self.current_path(p),
-                    listed: p.listed,
-                    preferences: p.preferences(),
-                })
+                // Nor a folder a private drop added, which is forgotten on quit.
+                let file = self.current_path(p);
+                if matches!(&p.source, Some(PaneSource::Folder(d)) if self.in_private_source(d))
+                    || file.as_ref().is_some_and(|f| self.in_private_source(f))
+                {
+                    return None;
+                }
+                Some(PaneState { source: p.source.clone()?, file, listed: p.listed, preferences: p.preferences() })
             })
             .collect();
+        let scope = self.public_scope.as_ref().unwrap_or(&self.scope);
+        let private = matches!(scope, Scope::Folder(d) if self.in_private_source(d));
         Session {
-            scope: self.public_scope.clone().unwrap_or_else(|| self.scope.clone()),
+            scope: if private { Scope::All } else { scope.clone() },
             kind: self.kind,
+            orientation: self.orientation,
             sort: self.sort,
             sort_dir: self.sort_dir,
             tile_size: self.tile_size,
@@ -127,6 +132,7 @@ impl Rosier {
     pub(super) fn apply_view(&mut self, s: &Session) {
         self.scope = s.scope.clone();
         self.kind = s.kind;
+        self.orientation = s.orientation;
         self.sort = s.sort;
         self.sort_dir = s.sort_dir;
         self.tile_size = s.tile_size.clamp(theme::TILE_MIN, theme::TILE_MAX);
@@ -143,6 +149,7 @@ impl Rosier {
         self.settings = s.settings;
         self.nsfw_tags = s.nsfw_tags.clone();
         self.lib.set_hide_nsfw(s.settings.hide_nsfw);
+        self.tell_memory();
         self.split_side = s.split_side;
         self.panes = (0..s.split).map(Pane::at_place).collect();
         self.focused = s.focused.min(s.split - 1);

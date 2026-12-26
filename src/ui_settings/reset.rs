@@ -34,7 +34,7 @@ impl Kept {
         let s = &mut new.settings;
         match page {
             Page::General => {
-                s.start_in_library = usual.start_in_library;
+                (s.start_in_library, s.save_memory) = (usual.start_in_library, usual.save_memory);
                 (new.language, new.light) = (None, None);
             }
             Page::Viewer => {
@@ -56,6 +56,7 @@ impl Kept {
                 (s.blur_thumbs, s.blur_strength) = (usual.blur_thumbs, usual.blur_strength);
                 (s.blur_nsfw, s.hide_nsfw, s.auto_tag_nsfw) = (usual.blur_nsfw, usual.hide_nsfw, usual.auto_tag_nsfw);
                 s.civitai_sync = usual.civitai_sync;
+                (s.hide_file_names, s.hide_folder_names) = (usual.hide_file_names, usual.hide_folder_names);
                 (s.background, s.own_background) = (usual.background, usual.own_background);
                 new.nsfw_tags = crate::nsfw::DEFAULT_TAGS.to_string();
             }
@@ -101,6 +102,7 @@ impl Rosier {
                 cx.notify();
             });
         }
+        self.apply_memory(cx);
         let stacks = |s: &Settings| (s.raw_with_jpeg, s.stack_bursts);
         if stacks(&now.settings) != stacks(&to.settings) {
             self.reshow();

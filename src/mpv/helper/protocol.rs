@@ -20,6 +20,7 @@ pub(super) enum Request {
     Grab { path: PathBuf, start: String, max_long: u32, viewer: bool },
     Probe(PathBuf),
     ProbeMeta(PathBuf),
+    Size(PathBuf),
     // These exercise transport failure without needing libmpv. The normal
     // executable serves unit tests too; only tests send these private kinds.
     Sleep(u32),
@@ -30,6 +31,7 @@ pub(super) enum Reply {
     Image(Bgra, (u32, u32)),
     Duration(f64),
     Meta(Vec<(String, String)>),
+    Size(u32, u32),
     Error { message: String, panic: bool },
 }
 
@@ -140,7 +142,7 @@ pub(super) fn write_request(w: &mut impl Write, request: &Request) -> Result<()>
             field(&mut data, &path_bytes(path))?;
         }
         Request::ProbeMeta(path) => {
-            data.push(4);
+            data.push(5);
             field(&mut data, &path_bytes(path))?;
         }
         Request::Sleep(ms) => {
@@ -148,6 +150,10 @@ pub(super) fn write_request(w: &mut impl Write, request: &Request) -> Result<()>
             data.extend_from_slice(&ms.to_le_bytes());
         }
         Request::Exit => data.push(3),
+        Request::Size(path) => {
+            data.push(4);
+            field(&mut data, &path_bytes(path))?;
+        }
     }
     ensure!(data.len() as u64 <= MAX_TEXT, "decoder request too large");
     w.write_all(&(data.len() as u64).to_le_bytes())?;
@@ -175,7 +181,8 @@ pub(super) fn read_request(r: &mut impl Read) -> Result<Option<Request>> {
         1 => Request::Probe(path_from(read_field(&mut r)?)?),
         2 => Request::Sleep(u32_from(&mut r)?),
         3 => Request::Exit,
-        4 => Request::ProbeMeta(path_from(read_field(&mut r)?)?),
+        4 => Request::Size(path_from(read_field(&mut r)?)?),
+        5 => Request::ProbeMeta(path_from(read_field(&mut r)?)?),
         _ => bail!("unknown decoder request"),
     };
     ensure!(r.is_empty(), "trailing decoder request bytes");
@@ -199,8 +206,14 @@ pub(super) fn write_reply(w: &mut impl Write, reply: &Reply) -> Result<()> {
             header.extend_from_slice(&seconds.to_le_bytes());
             &[]
         }
-        Reply::Meta(tags) => {
+        Reply::Size(width, height) => {
             header.push(4);
+            header.extend_from_slice(&width.to_le_bytes());
+            header.extend_from_slice(&height.to_le_bytes());
+            &[]
+        }
+        Reply::Meta(tags) => {
+            header.push(5);
             meta_buf.extend_from_slice(&u32::try_from(tags.len())?.to_le_bytes());
             for (k, v) in tags {
                 field(&mut meta_buf, k.as_bytes())?;
@@ -238,11 +251,15 @@ pub(super) fn read_reply(r: &mut impl Read) -> Result<Reply> {
             r.read_exact(&mut value)?;
             Ok(Reply::Duration(f64::from_le_bytes(value)))
         }
+        4 => {
+            ensure!(n == 9, "invalid decoder size");
+            Ok(Reply::Size(u32_from(r)?, u32_from(r)?))
+        }
         tag @ (2 | 3) => {
             ensure!(n <= MAX_TEXT, "decoder error too large");
             Ok(Reply::Error { message: String::from_utf8(bytes(r, n - 1)?)?, panic: tag == 3 })
         }
-        4 => {
+        5 => {
             ensure!((5..=MAX_TEXT).contains(&n), "invalid decoder metadata reply");
             let data = bytes(r, n - 1)?;
             let mut r = data.as_slice();
@@ -281,7 +298,8 @@ mod tests {
             Request::Grab { path: path.clone(), start: "10%".into(), max_long: 1920, viewer: true },
             Request::Grab { path: path.clone(), start: "00:01:02.5".into(), max_long: 64, viewer: false },
             Request::Probe(path.clone()),
-            Request::ProbeMeta(path),
+            Request::ProbeMeta(path.clone()),
+            Request::Size(path),
             Request::Sleep(10),
             Request::Exit,
         ];
@@ -302,6 +320,7 @@ mod tests {
         let replies = [
             Reply::Image(Bgra { width: 2048, height: 1024, pixels: pixels.clone() }, (8192, 4096)),
             Reply::Duration(123.456),
+            Reply::Size(1080, 1920),
             Reply::error(anyhow::anyhow!("could not decode 雪\nfile")),
             Reply::error(DecoderPanic("caught panic".into()).into()),
         ];
@@ -316,6 +335,7 @@ mod tests {
         assert_eq!(image.pixels, pixels);
         let Reply::Duration(seconds) = read_reply(&mut input).unwrap() else { panic!("duration reply") };
         assert_eq!(seconds, 123.456);
+        assert!(matches!(read_reply(&mut input).unwrap(), Reply::Size(1080, 1920)));
         let error = read_reply(&mut input).unwrap().result().err().unwrap();
         assert_eq!(error.to_string(), "could not decode 雪\nfile");
         assert!(error.downcast_ref::<DecoderPanic>().is_none());

@@ -7,13 +7,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::library::PaneSource;
-use crate::library::{Dir, KindFilter, Scope, SortBy};
+use crate::library::{Dir, KindFilter, Orientation, Scope, SortBy};
 use crate::prefs::{Background, FirstView, Fit, MAX_VOLUME, PanePreferences, Settings, TileMotion, clamp_interval};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub scope: Scope,
     pub kind: KindFilter,
+    pub orientation: Orientation,
     pub sort: SortBy,
     /// Which way `sort` runs; None for the list's own order.
     pub sort_dir: Option<Dir>,
@@ -57,12 +58,13 @@ pub struct PaneState {
 }
 
 /// The lines of the session file that the settings window sets.
-const SETTINGS_KEYS: [&str; 29] = [
+const SETTINGS_KEYS: [&str; 32] = [
     "scheme",
     "fade",
     "crop-margins",
     "split-wide",
     "start",
+    "save-memory",
     "wheel",
     "video-tiles",
     "book-tiles",
@@ -78,6 +80,8 @@ const SETTINGS_KEYS: [&str; 29] = [
     "civitai-sync",
     "nsfw-tags",
     "blur-strength",
+    "hide-file-names",
+    "hide-folder-names",
     "background",
     "own-background",
     "magnifier",
@@ -157,6 +161,9 @@ impl Session {
             }
         }
         put("kind", ["all", "photos", "videos", "books"][self.kind as usize]);
+        if self.orientation != Orientation::All {
+            put("orientation", ["all", "tall", "wide", "square"][self.orientation as usize]);
+        }
         put("sort", ["name", "date", "size", "taken"][self.sort as usize]);
         if let Some(dir) = self.sort_dir {
             put("sort-dir", if dir == Dir::Asc { "asc" } else { "desc" });
@@ -191,8 +198,17 @@ impl Session {
         if s.start_in_library {
             put("start", "library");
         }
+        if s.save_memory {
+            put("save-memory", "1");
+        }
         if s.wheel_zooms {
             put("wheel", "zoom");
+        }
+        if s.hide_file_names {
+            put("hide-file-names", "1");
+        }
+        if s.hide_folder_names {
+            put("hide-folder-names", "1");
         }
         if s.video_tiles != usual.video_tiles {
             put("video-tiles", s.video_tiles.key());
@@ -333,6 +349,9 @@ impl Session {
                 ("kind", "photos") => s.kind = KindFilter::Photos,
                 ("kind", "videos") => s.kind = KindFilter::Videos,
                 ("kind", "books") => s.kind = KindFilter::Books,
+                ("orientation", "tall") => s.orientation = Orientation::Tall,
+                ("orientation", "wide") => s.orientation = Orientation::Wide,
+                ("orientation", "square") => s.orientation = Orientation::Square,
                 ("sort", "name") => s.sort = SortBy::Name,
                 ("sort", "date") => s.sort = SortBy::Date,
                 ("sort", "taken") => s.sort = SortBy::Taken,
@@ -352,6 +371,9 @@ impl Session {
                 ("crop-margins", v) => s.crop_margins = v == "1",
                 ("split-wide", v) => s.split_wide = v == "1",
                 ("start", v) => s.settings.start_in_library = v == "library",
+                ("save-memory", v) => s.settings.save_memory = v == "1",
+                ("hide-file-names", v) => s.settings.hide_file_names = v == "1",
+                ("hide-folder-names", v) => s.settings.hide_folder_names = v == "1",
                 ("wheel", v) => s.settings.wheel_zooms = v == "zoom",
                 ("video-tiles", v) => {
                     s.settings.video_tiles = TileMotion::from_key(v).unwrap_or(s.settings.video_tiles);
@@ -501,6 +523,7 @@ mod tests {
         Session {
             scope: Scope::All,
             kind: KindFilter::All,
+            orientation: Orientation::All,
             sort: SortBy::Name,
             sort_dir: None,
             tile_size: 180.0,
@@ -561,6 +584,7 @@ mod tests {
         let s = Session {
             scope: Scope::Folder("/pics/trip 2026".into()),
             kind: KindFilter::Videos,
+            orientation: Orientation::Tall,
             sort: SortBy::Date,
             sort_dir: Some(Dir::Asc),
             tile_size: 240.0,
@@ -576,6 +600,7 @@ mod tests {
             split_wide: true,
             settings: Settings {
                 start_in_library: true,
+                save_memory: true,
                 wheel_zooms: true,
                 video_tiles: TileMotion::Never,
                 book_tiles: TileMotion::All,
@@ -592,6 +617,8 @@ mod tests {
                 auto_tag_nsfw: true,
                 civitai_sync: true,
                 blur_strength: 80,
+                hide_file_names: true,
+                hide_folder_names: true,
                 own_background: true,
                 magnifier: 90,
                 filmstrip: false,
@@ -647,6 +674,7 @@ mod tests {
         let before = "scope all\nscheme dark\nfade 1\nplayer 0\npane-folder /seen\ninterval 7\n";
         let settings = Settings {
             start_in_library: true,
+            save_memory: true,
             wheel_zooms: true,
             video_tiles: TileMotion::Never,
             book_tiles: TileMotion::All,
@@ -663,6 +691,8 @@ mod tests {
             auto_tag_nsfw: true,
             civitai_sync: true,
             blur_strength: 80,
+            hide_file_names: true,
+            hide_folder_names: true,
             own_background: true,
             magnifier: 90,
             filmstrip: false,

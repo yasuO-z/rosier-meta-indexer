@@ -200,8 +200,12 @@ impl Rosier {
         }
     }
 
-    /// The blur size to apply to tile `i`.
+    /// The blur size to apply to tile `i`. In the viewer it is a book in the
+    /// row of an empty pane, which is clear unless NSFW blur applies.
     fn tile_blur(&self, i: usize) -> Option<u32> {
+        if self.screen == super::Screen::Split {
+            return (self.settings.blur_nsfw && self.lib.is_nsfw(i)).then(|| self.settings.blur_px());
+        }
         self.settings.blur_for(self.lib.is_nsfw(i))
     }
 
@@ -278,7 +282,7 @@ impl Rosier {
             let _ = this.update(cx, |this, cx| {
                 if this.tile_hover_seq == seq
                     && (this.screen == Screen::Browse || this.recent_flips(i))
-                    && this.thumbs.visible.contains(&i)
+                    && this.viewer_thumbs().visible.contains(&i)
                     && this.lib.path(i) == Some(path.as_path())
                 {
                     if by_itself(this, i) {

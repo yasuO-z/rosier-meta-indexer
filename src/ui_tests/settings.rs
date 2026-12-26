@@ -25,6 +25,14 @@ fn open_page(h: &mut Harness, to: Page) {
     assert_eq!(page(h), Some(to));
 }
 
+/// Scrolls the page to its end.
+fn scroll_down(h: &mut Harness) {
+    let position = drawn_bounds("settings-window").unwrap().center() + point(px(60.0), px(0.0));
+    let delta = gpui::ScrollDelta::Pixels(point(px(0.0), px(-2000.0)));
+    h.cx.simulate_event(gpui::ScrollEvent { position, delta, ..Default::default() });
+    h.settle();
+}
+
 fn session_text(h: &mut Harness) -> String {
     h.update(|r, _| r.save_session());
     let file = h.read(|r| crate::session::file(&r.db_path));
@@ -198,6 +206,51 @@ fn rosier_can_start_in_the_library(cx: &mut TestAppContext) {
     assert!(h.wait_for(|r| (r.loaded && r.restore.is_none()).then_some(())).is_some());
     assert_eq!(h.read(|r| r.screen), Screen::Browse);
     assert!(h.read(|r| r.panes[0].source.is_some()), "Esc still goes back to it");
+}
+
+/// With memory before speed no picture is decoded ahead and none that was left
+/// is kept. Turned back, the next one is decoded ahead again.
+#[gpui::test]
+fn memory_can_come_before_speed(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_named(&mut h, "img_2.jpg");
+    assert!(h.wait_for(|r| (!r.panes[0].ready.is_empty()).then_some(())).is_some(), "the next one is ready");
+    let ahead = h.read(|r| r.test_prefetch_completed);
+    h.keys("ctrl-,");
+    click(&mut h, "settings-memory-1");
+    assert!(h.read(|r| r.settings.save_memory && r.panes[0].ready.is_empty()));
+    h.keys("escape right");
+    assert!(h.wait_for(|r| (r.panes[0].shown == r.panes[0].current()).then_some(())).is_some());
+    h.keys("right");
+    assert!(h.wait_for(|r| (r.panes[0].shown == r.panes[0].current()).then_some(())).is_some());
+    assert_eq!(h.read(|r| (r.test_prefetch_completed, r.panes[0].ready.len())), (ahead, 0));
+    session_text(&mut h);
+    let mut h = h.restart(cx);
+    assert!(h.wait_for(|r| (r.loaded && r.restore.is_none()).then_some(())).is_some());
+    assert!(h.read(|r| r.settings.save_memory && r.thumbs.small), "kept for the next start");
+    h.keys("ctrl-,");
+    click(&mut h, "settings-memory-0");
+    h.keys("escape left");
+    assert!(h.wait_for(|r| (!r.panes[0].ready.is_empty()).then_some(())).is_some(), "ready again");
+}
+
+/// In vertical scroll the rows behind are let go and one ahead is kept.
+#[gpui::test]
+fn memory_before_speed_keeps_fewer_rows_of_a_column(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_named(&mut h, "img_2.jpg");
+    let column = crate::book::Layout { spread: false, rtl: false, vertical: true, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(column), cx));
+    let rows = |h: &mut Harness| {
+        let idle = |r: &Rosier| (r.test_strip_requests > 0 && r.panes[0].strip_loading.is_empty()).then_some(());
+        assert!(h.wait_for(idle).is_some());
+        h.read(|r| r.panes[0].strip.len())
+    };
+    let before = rows(&mut h);
+    h.keys("ctrl-,");
+    click(&mut h, "settings-memory-1");
+    let after = rows(&mut h);
+    assert!(after < before && after > 0, "{before} rows, then {after}");
 }
 
 /// The wheel zooms and Ctrl + wheel steps once that is set. Over the filmstrip
@@ -551,7 +604,7 @@ fn the_settings_fit_a_small_window_in_every_language(cx: &mut TestAppContext) {
     for (lang, (code, ..)) in crate::i18n::LANGS.iter().enumerate() {
         crate::i18n::set(lang);
         for (at, names) in [
-            (Page::General, &["settings-language", "settings-scheme-2", "settings-start-1"][..]),
+            (Page::General, &["settings-language", "settings-scheme-2", "settings-start-1", "settings-memory-1"][..]),
             (Page::Viewer, &["settings-ctrl-wheel-1", "settings-filmstrip", "settings-magnifier"]),
             (Page::Books, &["settings-direction-1", "settings-first-view-2", "settings-crop", "settings-split"]),
             (
@@ -644,4 +697,79 @@ fn a_page_is_put_back_to_how_rosier_comes(cx: &mut TestAppContext) {
     assert_eq!(h.read(|r| (r.settings.search_prompts, r.scheme_choice)), (true, None));
     assert_eq!(h.read(|r| crate::prefs::Settings { search_prompts: false, ..r.settings }), usual);
     assert!(h.read(|r| r.password.is_some()));
+}
+
+/// File names off the screen are off it everywhere but in the info panel, and
+/// folders have numbers. Both last, and Reset brings the names back.
+#[gpui::test]
+fn hidden_names_are_nowhere(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let root = h.read(|r| r.lib.sources[0].path.clone());
+    let trip = root.join("trip");
+    let words = |h: &mut Harness| h.read(|r| (r.status_meta().join(" "), r.folder_title(&trip)));
+    h.keys("home right");
+    let before = words(&mut h);
+    assert!(before.0.contains(".jpg") || before.0.contains(".png"), "{before:?}");
+    assert!(before.1.ends_with("trip"));
+    open_page(&mut h, Page::Privacy);
+    h.update(|r, cx| {
+        r.settings.hide_file_names = true;
+        r.settings.hide_folder_names = true;
+        cx.notify();
+    });
+    h.keys("escape");
+    let after = words(&mut h);
+    assert!(!after.0.contains(".jpg") && !after.0.contains(".png"), "{after:?}");
+    // The library folder is 1, and those in it follow in the sidebar's order.
+    let folders = h.read(|r| r.lib.side_folders[0].iter().map(|f| f.path.clone()).collect::<Vec<_>>());
+    for (k, dir) in std::iter::once(&root).chain(&folders).enumerate() {
+        let n = crate::i18n::tf("names.folder", &[("n", (k + 1).to_string())]);
+        assert_eq!(h.read(|r| r.folder_title(dir)), n);
+        assert_eq!(h.read(|r| r.row_alias(0, k.checked_sub(1))), Some(n));
+    }
+    open_named(&mut h, "img_2.jpg");
+    let title = h.read(|r| r.title()).unwrap();
+    assert_eq!(title, (h.read(|r| r.counter(0)), None), "the place alone");
+    let text = session_text(&mut h);
+    assert!(text.contains("hide-file-names 1") && text.contains("hide-folder-names 1"));
+    open_page(&mut h, Page::Privacy);
+    click(&mut h, "settings-reset");
+    assert!(h.read(|r| !r.settings.hide_file_names && !r.settings.hide_folder_names));
+    assert_eq!(h.read(|r| r.title()).unwrap().0, "img_2.jpg");
+}
+
+/// The cards of the page set each.
+#[gpui::test]
+fn names_are_hidden_with_the_cards(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_page(&mut h, Page::Privacy);
+    let now = |h: &mut Harness| h.read(|r| (r.settings.hide_file_names, r.settings.hide_folder_names));
+    assert_eq!(now(&mut h), (false, false));
+    h.update(|r, _| r.sync_note = Some("Took the stars off beach.jpg".into()));
+    click(&mut h, "settings-file-names-1");
+    assert_eq!(h.read(|r| r.sync_note.clone()), None, "a name said before goes too");
+    assert_eq!(now(&mut h), (true, false));
+    scroll_down(&mut h);
+    click(&mut h, "settings-folder-names-1");
+    assert_eq!(now(&mut h), (true, true));
+    click(&mut h, "settings-folder-names-0");
+    assert_eq!(now(&mut h), (true, false));
+}
+
+/// Folders that only lead to one another are one row in the sidebar. By number
+/// the way to it has the library folder and that row, each once.
+#[gpui::test]
+fn the_way_to_a_numbered_folder_has_each_number_once(cx: &mut TestAppContext) {
+    let dir = TempDir::new("names-deep");
+    let src = dir.0.join("Pictures");
+    picture(&src.join("a/b/c/x.png"), 16, 16, 1);
+    let mut h = Harness::open_in(cx, dir, vec![src]);
+    let c = h.wait_for(|r| r.lib.side_folders.first()?.last().map(|f| f.path.clone())).unwrap();
+    h.update(|r, cx| {
+        r.settings.hide_folder_names = true;
+        r.set_scope(Scope::Folder(c.clone()), cx);
+    });
+    assert!(c.ends_with("c"));
+    assert_eq!(h.read(|r| (r.numbered(&c), r.numbered(c.parent().unwrap()))), (true, false));
+    assert!(drawn_bounds("crumb-1").is_some() && drawn_bounds("crumb-2").is_none());
 }

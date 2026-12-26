@@ -29,6 +29,7 @@ mod models;
 mod moving_tiles;
 mod nsfw;
 mod opening;
+mod orient_filter;
 mod panes;
 mod pointer;
 mod presses;
