@@ -220,8 +220,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Homebrew's libraries need the macOS they are built for, that of the
+          # runner. 15 is the oldest it still has them for.
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
