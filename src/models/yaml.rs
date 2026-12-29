@@ -361,7 +361,7 @@ mod tests {
         let entries = parse_content(&yaml, Some(Path::new("/fallback")));
         let summary: Vec<(&str, &str, String)> = entries
             .iter()
-            .map(|e| (e.section.as_str(), e.category.as_str(), e.path.to_string_lossy().into_owned()))
+            .map(|e| (e.section.as_str(), e.category.as_str(), e.path.to_string_lossy().replace('\\', "/")))
             .collect();
         assert_eq!(
             summary,
