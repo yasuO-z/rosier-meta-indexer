@@ -243,7 +243,13 @@ pub fn scan_folder(
         return Vec::new();
     }
     let mut found = Vec::new();
-    for entry in jwalk::WalkDir::new(&folder.path).skip_hidden(false).follow_links(false).into_iter().flatten() {
+    for entry in jwalk::WalkDir::new(&folder.path)
+        .skip_hidden(false)
+        .follow_links(false)
+        .parallelism(jwalk::Parallelism::Serial)
+        .into_iter()
+        .flatten()
+    {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
