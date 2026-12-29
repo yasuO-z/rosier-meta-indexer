@@ -1,9 +1,9 @@
 # rosier: de strings (Project Fluent). See locales/en.ftl for the reference.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = Foto- und Videobetrachter
 app-description = Schneller Betrachter für riesige Ordner voller Fotos und Videos. Bis zu vier gleichzeitig.
-app-quit = Rosier beenden
+app-quit = App beenden
 app-settings = Einstellungen…
 
 onboard-folders-title = Wo sind deine Fotos und Videos?
@@ -277,7 +277,7 @@ settings-viewer = Anzeige
 settings-books = Comics & Bücher
 settings-privacy = Datenschutz
 settings-support = Unterstützen
-settings-about = Über Rosier
+settings-about = Info
 settings-language = Sprache
 settings-scheme = Erscheinungsbild
 settings-scheme-system = System

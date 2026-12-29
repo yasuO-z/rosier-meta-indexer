@@ -1,9 +1,9 @@
 # rosier: en strings (Project Fluent). This is the reference catalog for the other languages.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = Picture and video viewer
 app-description = Fast viewer for huge folders of pictures and videos. Watch up to four at once.
-app-quit = Quit Rosier
+app-quit = Quit App
 app-settings = Settings…
 
 onboard-folders-title = Where are your pictures and videos?
@@ -277,7 +277,7 @@ settings-viewer = Viewer
 settings-books = Comics & books
 settings-privacy = Privacy
 settings-support = Support
-settings-about = About Rosier
+settings-about = About
 settings-language = Language
 settings-scheme = Appearance
 settings-scheme-system = System

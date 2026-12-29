@@ -1,9 +1,9 @@
 # rosier: ko strings (Project Fluent). See locales/en.ftl for the reference.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = 사진·동영상 뷰어
 app-description = 많은 사진과 동영상을 빠르게 보여 주는 뷰어. 최대 4개를 동시에 볼 수 있습니다.
-app-quit = Rosier 종료
+app-quit = 앱 종료
 app-settings = 설정…
 
 onboard-folders-title = 사진과 동영상은 어디에 있나요?
@@ -274,7 +274,7 @@ settings-viewer = 뷰어
 settings-books = 만화・책
 settings-privacy = 개인정보
 settings-support = 후원
-settings-about = Rosier 정보
+settings-about = 정보
 settings-language = 언어
 settings-scheme = 모양
 settings-scheme-system = 시스템

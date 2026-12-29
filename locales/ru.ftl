@@ -1,9 +1,9 @@
 # rosier: ru strings (Project Fluent). See locales/en.ftl for the reference.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = Просмотр фото и видео
 app-description = Быстрый просмотр огромных папок с фото и видео. До четырёх одновременно.
-app-quit = Завершить Rosier
+app-quit = Завершить приложение
 app-settings = Настройки…
 
 onboard-folders-title = Где ваши фото и видео?
@@ -278,7 +278,7 @@ settings-viewer = Просмотр
 settings-books = Комиксы, книги
 settings-privacy = Приватность
 settings-support = Поддержать
-settings-about = О Rosier
+settings-about = О программе
 settings-language = Язык
 settings-scheme = Оформление
 settings-scheme-system = Системное

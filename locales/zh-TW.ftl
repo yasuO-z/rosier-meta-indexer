@@ -1,9 +1,9 @@
 # rosier: zh-TW strings (Project Fluent). See locales/en.ftl for the reference.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = 圖片與影片檢視器
 app-description = 快速瀏覽大量圖片與影片的檢視器，最多可同時觀看四個。
-app-quit = 結束 Rosier
+app-quit = 結束應用程式
 app-settings = 設定…
 
 onboard-folders-title = 照片和影片在哪裡？
@@ -274,7 +274,7 @@ settings-viewer = 檢視器
 settings-books = 漫畫・書籍
 settings-privacy = 隱私
 settings-support = 支持
-settings-about = 關於 Rosier
+settings-about = 關於
 settings-language = 語言
 settings-scheme = 外觀
 settings-scheme-system = 跟隨系統

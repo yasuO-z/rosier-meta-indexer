@@ -223,6 +223,7 @@ sudo apt install ./rosier-meta-indexer-*-x86_64-unknown-linux-gnu.deb
 Fedora:
 
 ```sh
+sudo rpm --import https://raw.githubusercontent.com/yasuO-z/rosier-meta-indexer/main/packaging/linux/rosier-meta-indexer.gpg.asc
 sudo dnf install ./rosier-meta-indexer-*-x86_64-unknown-linux-gnu.rpm
 ```
 
@@ -263,10 +264,20 @@ cargo build --release --locked
 <details>
 <summary>Verifying a release</summary>
 
-Each release includes `checksums.txt` signed with cosign, SLSA provenance (`rosier-meta-indexer-<tag>.intoto.jsonl`), GitHub build attestations, and a CycloneDX SBOM (`rosier-meta-indexer-<tag>-sbom.cdx.json`). With the files of one release in the current directory, `<tag>` being its tag (such as `v0.1.0`):
+Each release includes `checksums.txt` signed with both GPG (`checksums.txt.asc`) and cosign (`checksums.txt.sigstore.json`), signed `.rpm` packages, SLSA provenance (`rosier-meta-indexer-<tag>.intoto.jsonl`), GitHub build attestations, and a CycloneDX SBOM (`rosier-meta-indexer-<tag>-sbom.cdx.json`). With the files of one release in the current directory, `<tag>` being its tag (such as `v0.1.0`):
 
 ```sh
 sha256sum --ignore-missing --check checksums.txt
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/yasuO-z/rosier-meta-indexer/main/packaging/linux/rosier-meta-indexer.gpg.asc | gpg --import
+gpg --verify checksums.txt.asc checksums.txt
+```
+
+```sh
+sudo rpm --import https://raw.githubusercontent.com/yasuO-z/rosier-meta-indexer/main/packaging/linux/rosier-meta-indexer.gpg.asc
+rpm --checksig rosier-meta-indexer-<tag>-x86_64-unknown-linux-gnu.rpm
 ```
 
 ```sh

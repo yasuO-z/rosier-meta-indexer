@@ -134,7 +134,7 @@ impl Rosier {
                                 div()
                                     .text_size(px(17.0))
                                     .line_height(px(25.0))
-                                    .child(concat!("Rosier Meta Indexer ", env!("CARGO_PKG_VERSION"))),
+                                    .child(concat!("Rosier MetaIndexer ", env!("CARGO_PKG_VERSION"))),
                             )
                             .child(
                                 div()

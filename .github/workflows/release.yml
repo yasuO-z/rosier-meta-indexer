@@ -133,18 +133,104 @@ jobs:
             test -s "dist/${f}" || { echo "::error::missing ${f}"; exit 1; }
           done
 
-      - name: Write checksums.txt
-        working-directory: dist
+      - name: Install rpm
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Sign RPM packages, write checksums.txt and GPG-sign checksums.txt
+        working-directory: dist
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -o pipefail
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "::error::GPG_PRIVATE_KEY secret is empty or not configured."
+            exit 1
+          fi
+
+          gnupg_home="$(mktemp -d "${RUNNER_TEMP}/gnupg.XXXXXX")"
+          verify_home="$(mktemp -d "${RUNNER_TEMP}/gnupg-verify.XXXXXX")"
+          rpm_db="$(mktemp -d "${RUNNER_TEMP}/rpmdb.XXXXXX")"
+          passphrase_file="$(mktemp "${RUNNER_TEMP}/gpg-pass.XXXXXX")"
+          exported_pub="$(mktemp "${RUNNER_TEMP}/gpg-pub.XXXXXX")"
+
+          cleanup() {
+            GNUPGHOME="${gnupg_home}" gpgconf --kill gpg-agent 2>/dev/null || true
+            GNUPGHOME="${verify_home}" gpgconf --kill gpg-agent 2>/dev/null || true
+            rm -rf "${gnupg_home}" "${verify_home}" "${rpm_db}" "${passphrase_file}" "${exported_pub}"
+          }
+          trap cleanup EXIT
+
+          chmod 700 "${gnupg_home}" "${verify_home}"
+          chmod 600 "${passphrase_file}"
+
+          printf '%s\n' 'allow-loopback-pinentry' > "${gnupg_home}/gpg-agent.conf"
+          cat > "${gnupg_home}/gpg.conf" <<'EOF'
+          batch
+          yes
+          pinentry-mode loopback
+          digest-algo SHA256
+          EOF
+          if [ -n "${GPG_PASSPHRASE}" ]; then
+            printf '%s\n' "${GPG_PASSPHRASE}" > "${passphrase_file}"
+            printf 'passphrase-file %s\n' "${passphrase_file}" >> "${gnupg_home}/gpg.conf"
+          fi
+
+          export GNUPGHOME="${gnupg_home}"
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --import
+
+          fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ { found=1; next } found && /^fpr:/ { print $10; exit }')"
+          if [ -z "${fpr}" ]; then
+            echo "::error::Failed to determine primary GPG key fingerprint from GPG_PRIVATE_KEY."
+            exit 1
+          fi
+
+          # Sign RPM packages before generating checksums.txt so checksums,
+          # attestations and SLSA provenance cover the signed archives.
+          rpmsign \
+            --define "_gpg_name ${fpr}" \
+            --define "_gpg_path ${gnupg_home}" \
+            --define "_gpg_digest_algo sha256" \
+            --addsign rosier-meta-indexer-*.rpm
+
           sha256sum -- rosier-meta-indexer-* > checksums.txt
           cat checksums.txt
           sha256sum --check checksums.txt
+
+          gpg --armor --detach-sign --local-user "${fpr}" --output checksums.txt.asc checksums.txt
+
+          gpg --armor --export "${fpr}" > "${exported_pub}"
+          verify_pub="${exported_pub}"
+          if [ -s "../packaging/linux/rosier-meta-indexer.gpg.asc" ]; then
+            verify_pub="../packaging/linux/rosier-meta-indexer.gpg.asc"
+          else
+            echo "::warning::packaging/linux/rosier-meta-indexer.gpg.asc not found; verifying against key exported from GPG_PRIVATE_KEY"
+          fi
+
+          rpm --dbpath "${rpm_db}" --initdb
+          rpmkeys --dbpath "${rpm_db}" --import "${verify_pub}"
+          for rpm_file in rosier-meta-indexer-*.rpm; do
+            sig_out="$(LC_ALL=C rpmkeys --dbpath "${rpm_db}" --checksig "${rpm_file}")"
+            echo "${sig_out}"
+            case "${sig_out}" in
+              *"digests signatures OK"*) ;;
+              *)
+                echo "::error::RPM signature verification failed for ${rpm_file}"
+                exit 1
+                ;;
+            esac
+          done
+
+          GNUPGHOME="${verify_home}" gpg --batch --import "${verify_pub}"
+          GNUPGHOME="${verify_home}" gpg --batch --verify checksums.txt.asc checksums.txt
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless: the certificate names this workflow and the tag.
-      - name: Sign checksums.txt
+      - name: Sign checksums.txt with cosign
         working-directory: dist
         run: cosign sign-blob --yes --bundle checksums.txt.sigstore.json checksums.txt
 
@@ -224,4 +310,4 @@ jobs:
             --title "${GITHUB_REF_NAME}" \
             --notes-file dist/release-notes.md \
             "${prerelease[@]}" \
-            dist/rosier-meta-indexer-* dist/checksums.txt dist/checksums.txt.sigstore.json
+            dist/rosier-meta-indexer-* dist/checksums.txt dist/checksums.txt.asc dist/checksums.txt.sigstore.json

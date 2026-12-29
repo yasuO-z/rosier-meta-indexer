@@ -1,9 +1,9 @@
 # rosier: ja strings (Project Fluent). See locales/en.ftl for the reference.
 
-app-title = Rosier
+app-title = Rosier MetaIndexer
 app-generic = 写真・動画ビューワ
 app-description = 大量の写真と動画をすばやく表示するビューワ。最大 4 画面で同時に見られます。
-app-quit = Rosierを終了
+app-quit = アプリを終了
 app-settings = 設定…
 
 onboard-folders-title = 写真や動画はどこにありますか？
@@ -274,7 +274,7 @@ settings-viewer = ビューア
 settings-books = 漫画・本
 settings-privacy = プライバシー
 settings-support = 支援
-settings-about = Rosier について
+settings-about = バージョン情報
 settings-language = 言語
 settings-scheme = 外観
 settings-scheme-system = システム
