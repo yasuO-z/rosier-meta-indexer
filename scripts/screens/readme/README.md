@@ -64,9 +64,21 @@ cut.py makes each file listed in [media.txt](media.txt) from the screenshots and
 python3 scripts/screens/readme/cut.py scripts/screens/readme/media.txt ~/rosier-bench/readme-out/capture docs/images
 ```
 
+names.jpg and names-settings.jpg are parts of a window, cut from screenshots of names.flow at twice the density so that the text can be read.
+
 Look at every frame before committing: a wrong click, an empty pane or a thumbnail still loading means a flow needs another wait or another unrecorded pass.
 
-## 5. Make the Microsoft Store's files
+## 5. The video wall
+
+video-wall.webp is recorded over a library of its own, 113 clips cut from 31 videos on Wikimedia Commons:
+
+```sh
+python3 scripts/screens/readme/wall.py ~/rosier-bench/readme-library/wild ~/rosier-bench/promo/wall
+```
+
+Record it with wf-recorder at 60 frames a second, in a window of 1200x750 at twice the density. Set "Video thumbnails" to "Move them all" first. Use the smallest tiles, each in its own shape, and hide the sidebar. Drag the scrollbar down and back up without reaching the first or the last row, so that it ends where it began. The site has two more recordings of the same library, one for each way the thumbnails can play.
+
+## 6. Make the Microsoft Store's files
 
 The same capture makes the Store listing's screenshots (1440x900) and trailer (1920x1080, MP4 through ffmpeg) from [store.txt](store.txt). They are uploaded in Partner Center by hand, so keep them outside the repository:
 

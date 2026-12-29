@@ -78,10 +78,81 @@ impl<E: ParentElement + Styled + Sized> DrawnAs for E {
     }
 }
 
+/// Everything the last frame drew with `drawn_as`, by name.
+#[cfg(test)]
+pub fn drawn() -> Vec<(String, gpui::Bounds<gpui::Pixels>)> {
+    let mut all: Vec<_> = DRAWN.with_borrow(|d| d.iter().map(|(name, bounds)| (name.clone(), *bounds)).collect());
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
 /// Where the last frame drew the element named `name` with `drawn_as`.
 #[cfg(test)]
 pub fn drawn_bounds(name: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
     DRAWN.with_borrow(|d| d.get(name).copied())
+}
+
+/// What `build` makes, over the whole of its parent, while the pointer is there.
+///
+/// What a tile shows on hover alone was laid out for each of a hundred tiles in
+/// every frame, most of the time a screen of moving videos took to draw.
+pub fn under_pointer(build: impl FnOnce() -> AnyElement + 'static) -> gpui::Canvas<Option<AnyElement>> {
+    let made = move |bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window, cx: &mut gpui::App| {
+        bounds.contains(&window.mouse_position()).then(|| {
+            let mut made = build();
+            made.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            made
+        })
+    };
+    let draw =
+        |bounds: gpui::Bounds<gpui::Pixels>, made: Option<AnyElement>, window: &mut Window, cx: &mut gpui::App| {
+            let is_there = made.is_some();
+            window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, _| {
+                if phase == gpui::DispatchPhase::Capture && bounds.contains(&ev.position) != is_there {
+                    window.refresh();
+                }
+            });
+            if let Some(mut made) = made {
+                made.paint(window, cx);
+            }
+        };
+    gpui::canvas(made, draw).absolute().top_0().left_0().size_full()
+}
+
+/// Buttons that go together on the glass of the controls, on one dark rounded
+/// ground.
+pub fn control_group() -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .h(px(30.0))
+        .rounded_full()
+        .bg(gpui::rgba(0xffffff12))
+}
+
+/// A row of a menu to click, without what it says.
+pub fn menu_item(id: impl Into<ElementId>) -> Stateful<Div> {
+    identified(id)
+        .h(px(theme::ROW_H))
+        .px_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .rounded(px(theme::R_SMALL))
+        .text_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::raised_hover()))
+}
+
+/// An element of no size that has `listen` add its mouse listeners to the whole
+/// window in every frame.
+pub fn on_window(listen: impl FnOnce(&mut Window) + 'static) -> gpui::Canvas<()> {
+    gpui::canvas(|_, _, _| {}, move |_, _, window, _| listen(window)).absolute().size_0()
 }
 
 /// A picture or video frame `w` by `h`, absolutely placed by the caller.

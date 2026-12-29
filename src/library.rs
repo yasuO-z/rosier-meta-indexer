@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::by_path::ByPath;
 use crate::db::{Source, Watch};
 use crate::folder_colors::Color;
 use crate::media::{self, Entry, Kind};
@@ -334,6 +335,10 @@ impl Looked {
         &self.entries
     }
 
+    pub fn find(&self, path: &Path) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
     /// Whether this holds every folder `other` holds.
     pub fn covers(&self, other: &Looked) -> bool {
         other.dirs.iter().all(|d| self.has(d))
@@ -382,20 +387,28 @@ impl Looked {
         Looked { dirs: self.dirs.iter().filter(|d| dirs.contains(d)).cloned().collect(), entries: Arc::new(entries) }
     }
 
-    /// Without the folders that `sources` hold. Once a scan of those took
+    /// Without the folders that `sources` hold and `hidden` does not. Once a scan of those took
     /// their files in, the library's own entries are the ones to show.
-    pub fn without_held(&self, sources: &[Source]) -> Looked {
-        // A folder the library's scan leaves out (hidden, rosier's own) stays
-        // looked at: the scan did not read it.
-        let held =
-            |d: &Path| sources.iter().any(|s| d.starts_with(&s.path) && !crate::media::scan_leaves_out(&s.path, d));
+    pub fn without_held(&self, sources: &[Source], hidden: &[PathBuf]) -> Looked {
+        let held = |d: &Path| held_by(sources, hidden, d);
         if !self.dirs.iter().any(|d| held(d)) {
             return self.clone();
         }
-        let dirs: Vec<PathBuf> = self.dirs.iter().filter(|d| !held(d)).cloned().collect();
-        let entries = self.entries.iter().filter(|e| e.path.parent().is_some_and(|p| !held(p))).cloned().collect();
+        // By the file. One the scan leaves out, as a name that begins with a dot,
+        // stays looked at in a folder it holds.
+        let entries: Vec<Entry> = self.entries.iter().filter(|e| !held(&e.path)).cloned().collect();
+        let of_one = |d: &PathBuf| entries.iter().any(|e| e.path.parent() == Some(d));
+        let dirs: Vec<PathBuf> = self.dirs.iter().filter(|d| !held(d) || of_one(d)).cloned().collect();
         Looked { dirs, entries: Arc::new(entries) }
     }
+}
+
+/// Whether one of `sources` holds `path` and shows it. Not one the scan leaves
+/// out (its name begins with a dot, or it is rosier's own), nor one in a folder
+/// the user hid (`hidden`). Those are looked at.
+pub fn held_by(sources: &[Source], hidden: &[PathBuf], path: &Path) -> bool {
+    !hidden.iter().any(|x| path.starts_with(x))
+        && sources.iter().any(|s| path.starts_with(&s.path) && !crate::media::scan_leaves_out(&s.path, path))
 }
 
 /// Gives the files of a folder looked at their ids (see `with_visit`).
@@ -447,14 +460,15 @@ fn sidebar(
     let mut counts = vec![Counts::default(); sources.len()];
     let mut folders: Vec<HashMap<PathBuf, Counts>> = vec![HashMap::new(); sources.len()];
     for (dir, files) in dirs {
-        let Some((si, rel)) =
-            sources.iter().enumerate().find_map(|(si, s)| Some((si, dir.strip_prefix(&s.path).ok()?)))
-        else {
-            continue;
-        };
+        let Some(si) = crate::db::source_of(sources, dir) else { continue };
+        let Ok(rel) = dir.strip_prefix(&sources[si].path) else { continue };
         let mut held = Counts::default();
-        for &f in files {
+        // One only looked at (in a folder the user hid) is no part of the library.
+        for &f in files.iter().filter(|&&f| kept(items[f].id)) {
             held.add(items[f].kind);
+        }
+        if held == Counts::default() {
+            continue;
         }
         counts[si] += held;
         let mut folder = sources[si].path.clone();
@@ -565,6 +579,7 @@ pub struct Snapshot {
     pub recent: Vec<(PathBuf, i64)>,
     pub shifts: HashMap<PathBuf, BookShift>,
     pub bookmarks: HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+    pub turns: HashMap<PathBuf, u8>,
 }
 
 #[derive(Default)]
@@ -648,16 +663,16 @@ pub struct Library {
     /// Book view per folder or book, as the user left it. A folder with no
     /// entry is shown one item at a time, and a book with none as a spread,
     /// read right to left unless it says otherwise.
-    pub layouts: HashMap<PathBuf, crate::book::Layout>,
+    pub layouts: ByPath<crate::book::Layout>,
     /// Whether a book's margins are cropped, where the user said so for that
     /// book.
-    pub crops: HashMap<PathBuf, bool>,
+    pub crops: ByPath<bool>,
     /// The folders and books opened last.
     pub recent: Recent,
     /// Bookmarked pages, by book.
-    pub bookmarks: HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+    pub bookmarks: ByPath<std::collections::BTreeSet<usize>>,
     /// Pages set alone in a spread, by book.
-    pub shifts: HashMap<PathBuf, BookShift>,
+    pub shifts: ByPath<BookShift>,
     /// Files per source, for the sidebar. `side_folders` holds the folders
     /// under each at every depth.
     pub source_counts: Vec<Counts>,
@@ -714,11 +729,35 @@ impl SourceIssue {
     }
 }
 
+impl KindFilter {
+    pub fn takes(self, kind: Kind) -> bool {
+        match self {
+            KindFilter::All => true,
+            KindFilter::Photos => kind == Kind::Image,
+            KindFilter::Videos => kind == Kind::Video,
+            KindFilter::Books => kind == Kind::Book,
+        }
+    }
+}
+
 impl Library {
     /// Takes note that a database read is under way, until `apply` takes what
     /// it gave or `read_ended` says it failed.
-    pub fn read_started(&mut self) {
+    ///
+    /// Returns whether it has to wait for the changes made here by path to be
+    /// saved. It then has them, or what another rosier made of them since.
+    pub fn read_started(&mut self) -> bool {
         self.reads += 1;
+        // One under way may be from before changes that are no longer noted.
+        self.reads > 1
+            || [
+                self.bookmarks.read_began(),
+                self.layouts.read_began(),
+                self.crops.read_began(),
+                self.shifts.read_began(),
+                crate::turn::read_began(),
+            ]
+            .contains(&true)
     }
 
     pub fn read_ended(&mut self) {
@@ -800,15 +839,12 @@ impl Library {
         keep_ids(&mut self.taken, &mut s.taken);
         s.hidden.extend(self.hidden.iter().copied().filter(|&id| !kept(id)));
         s.favorites.extend(self.favorites.iter().copied().filter(|&id| !kept(id)));
-        s.shifts.extend(self.shifts.drain().filter(|(p, _)| outside(p)));
-        s.bookmarks.extend(self.bookmarks.drain().filter(|(p, _)| outside(p)));
-        s.crops.extend(self.crops.drain().filter(|(p, _)| outside(p)));
-        self.crops = s.crops;
-        let layouts: Vec<_> = self.layouts.drain().filter(|(p, _)| outside(p)).collect();
-        self.shifts = s.shifts;
-        self.bookmarks = s.bookmarks;
-        self.layouts = s.layouts.into_iter().map(|(p, b)| (p, crate::book::Layout::from_bits(b))).collect();
-        self.layouts.extend(layouts);
+        let layouts = s.layouts.into_iter().map(|(p, b)| (p, crate::book::Layout::from_bits(b))).collect();
+        self.layouts.take_read(layouts, outside);
+        self.shifts.take_read(s.shifts, outside);
+        self.bookmarks.take_read(s.bookmarks, outside);
+        self.crops.take_read(s.crops, outside);
+        crate::turn::add_read(s.turns);
         self.recent.merge(s.recent);
         // Before the index: it leaves them out of the counts.
         self.hidden = s.hidden;
@@ -876,26 +912,20 @@ impl Library {
         // anew is new.
         for (from, to) in &stats.renamed {
             crate::turn::rename(from, to);
-            if let Some(b) = self.bookmarks.remove(from) {
-                self.bookmarks.insert(to.clone(), b);
-            }
             self.recent.rename(from, to);
-            if let Some(l) = self.layouts.remove(from) {
-                self.layouts.insert(to.clone(), l);
+            self.bookmarks.rename(from, to);
+            self.layouts.rename(from, to);
+            // A folder read as pages has one too.
+            for (from, to) in crate::recent::renamed_folders(from, to) {
+                self.layouts.rename(from, to);
             }
-            // What an earlier file of that name had gives way, as in the database.
-            self.crops.remove(to);
-            if let Some(crop) = self.crops.remove(from) {
-                self.crops.insert(to.clone(), crop);
-            }
-            if let Some(s) = self.shifts.remove(from) {
-                self.shifts.insert(to.clone(), s);
-            }
+            self.crops.rename(from, to);
+            self.shifts.rename(from, to);
         }
         for p in &stats.replaced {
             crate::turn::forget(p);
-            self.bookmarks.remove(p);
-            self.crops.remove(p);
+            self.bookmarks.set(p, None);
+            self.crops.set(p, None);
         }
         // A new file under a deleted one's name may have its id: it starts
         // without the old one's marks.
@@ -941,6 +971,11 @@ impl Library {
         self.set_index(index);
     }
 
+    /// The file whose number in the library is `id`.
+    pub fn path_of(&self, id: i64) -> Option<&Path> {
+        self.path(*self.id_index.get(&id)?)
+    }
+
     /// Replaces the file list, keeping sources and favorites.
     pub fn set_index(&mut self, index: Index) {
         let Index { entries, id_index, dirs, source_counts, side_folders, keys } = index;
@@ -967,7 +1002,7 @@ impl Library {
     /// Adds entry `i` to the sidebar counts, or takes it off.
     fn count(&mut self, i: usize, add: bool) {
         let e = &self.entries[i];
-        let Some(si) = self.sources.iter().position(|s| e.path.starts_with(&s.path)) else {
+        let Some(si) = crate::db::source_of(&self.sources, &e.path) else {
             return;
         };
         let update = |c: &mut Counts| if add { c.add(e.kind) } else { c.remove(e.kind) };
@@ -1405,7 +1440,7 @@ impl Library {
     /// The JPEG a camera saved with the RAW file at `i`, of the same name in the
     /// same folder.
     pub fn jpeg_beside(&self, i: usize) -> Option<usize> {
-        self.beside(i, &crate::formats::RAW, &media::JPEG).next()
+        self.beside(i, self.path(i)?, &crate::formats::RAW, &media::JPEG).next()
     }
 
     /// The RAW files saved with the JPEG at `i`. There are two when a camera's
@@ -1413,26 +1448,34 @@ impl Library {
     ///
     /// With both a .jpg and a .jpeg of the name, they are the first one's.
     pub fn raws_beside(&self, i: usize) -> Vec<usize> {
-        self.beside(i, &media::JPEG, &crate::formats::RAW).filter(|&raw| self.jpeg_beside(raw) == Some(i)).collect()
+        let Some(jpeg) = self.path(i) else { return Vec::new() };
+        let raws = self.beside(i, jpeg, &media::JPEG, &crate::formats::RAW);
+        raws.filter(|&raw| self.jpeg_beside(raw) == Some(i)).collect()
     }
 
-    /// The files named as the one at `i`, one of `from`, but for an extension
-    /// of `to`, in any case.
+    /// The files named as `path`, one of `from` whose place is `i`, but for an
+    /// extension of `to`, in any case.
     ///
     /// Entries are in the order of their names, so they lie next to it. A name
     /// with another number of zeros can lie between.
-    fn beside<'a>(&'a self, i: usize, from: &[&str], to: &'a [&str]) -> impl Iterator<Item = usize> + use<'a> {
+    fn beside<'a>(
+        &'a self,
+        i: usize,
+        path: &'a Path,
+        from: &[&str],
+        to: &'a [&str],
+    ) -> impl Iterator<Item = usize> + use<'a> {
         const NEAR: usize = 16;
         let is = |path: &Path, of: &[&str]| media::ext_lower(path).is_some_and(|e| of.contains(&e.as_str()));
         let stem = |path: &'a Path| {
             let all = path.as_os_str().as_encoded_bytes();
             &all[..all.iter().rposition(|&b| b == b'.').unwrap_or(all.len())]
         };
-        let path = self.entries.get(i).map(|e| e.path.as_path()).filter(|p| is(p, from));
+        let path = Some(path).filter(|p| is(p, from));
         path.into_iter().flat_map(move |path| {
             (i.saturating_sub(NEAR)..(i + NEAR + 1).min(self.entries.len())).filter(move |&k| {
                 let other = &self.entries[k].path;
-                k != i && stem(other) == stem(path) && is(other, to)
+                stem(other) == stem(path) && is(other, to)
             })
         })
     }
@@ -1473,6 +1516,16 @@ impl Library {
             .filter(|&k| self.entries[k].path == was.path)
             .or_else(|| self.find(&was.path))
             .or_else(|| self.case_renamed(was))
+    }
+
+    /// The same, and where a JPEG went that stood for its RAW file, that one.
+    pub fn moved_or_raw(&self, old: &[Entry], i: usize) -> Option<usize> {
+        self.moved(old, i).or_else(|| {
+            let jpeg = &old.get(i)?.path;
+            let at = self.entries.partition_point(|e| media::natural_cmp(&e.path, jpeg).is_lt());
+            self.beside(at, jpeg, &media::JPEG, &crate::formats::RAW)
+                .find(|&raw| self.listed(raw) && self.jpeg_beside(raw).is_none())
+        })
     }
 
     /// Where `was` is if its name changed in case only, which keeps its id.
@@ -1540,12 +1593,7 @@ impl Library {
     }
 
     fn is_kind(&self, i: usize, kind: KindFilter) -> bool {
-        match kind {
-            KindFilter::All => true,
-            KindFilter::Photos => self.entries[i].kind == Kind::Image,
-            KindFilter::Videos => self.entries[i].kind == Kind::Video,
-            KindFilter::Books => self.entries[i].kind == Kind::Book,
-        }
+        kind.takes(self.entries[i].kind)
     }
 
     /// The counts of the sidebar for `kind` and `orientation` together. None for
@@ -1558,9 +1606,8 @@ impl Library {
         let count = |v: &mut dyn Iterator<Item = usize>| v.filter(|&i| fits(i)).count();
         let mut out = Narrowed { sources: vec![0; self.sources.len()], ..Default::default() };
         for (dir, files) in &self.dirs {
-            let Some((si, source)) = self.sources.iter().enumerate().find(|(_, s)| dir.starts_with(&s.path)) else {
-                continue;
-            };
+            let Some(si) = crate::db::source_of(&self.sources, dir) else { continue };
+            let source = &self.sources[si];
             let n = count(&mut files.iter().copied().filter(|&i| !self.is_hidden(i)));
             if n == 0 {
                 continue;
@@ -2079,7 +2126,8 @@ impl Library {
                     .iter()
                     .filter(|(d, _)| d.starts_with(p))
                     .flat_map(|(_, files)| files.iter().copied())
-                    .filter(|&i| listed(i))
+                    // A folder looked at lists its files itself, and none above it does.
+                    .filter(|&i| listed(i) && (kept(e[i].id) || e[i].path.parent() == Some(p)))
                     .collect();
                 // In the library's order: the map of folders gives another
                 // on each rescan, and the sorts below keep ties as they come.
@@ -2266,9 +2314,11 @@ impl Library {
         self.find(path).filter(|&i| self.listed(i)).into_iter().collect()
     }
 
-    /// Files directly in `dir`, not in its subfolders, in natural order.
+    /// Files directly in `dir`, not in its subfolders, in natural order. One no
+    /// scan lists, which was asked for by itself, is not among them.
     fn own_files(&self, dir: &Path) -> Vec<usize> {
-        self.dirs.get(dir).map_or_default(|v| v.iter().copied().filter(|&i| self.listed(i)).collect())
+        let of_scans = |i: usize| kept(self.entries[i].id) || !media::dot_name(&self.entries[i].path);
+        self.dirs.get(dir).map_or_default(|v| v.iter().copied().filter(|&i| self.listed(i) && of_scans(i)).collect())
     }
 }
 
@@ -2353,6 +2403,7 @@ pub(crate) mod tests {
             recent: vec![],
             shifts: HashMap::new(),
             bookmarks: HashMap::new(),
+            turns: Default::default(),
         };
         snap.nsfw.insert(3, NsfwState::AutoNsfw);
         lib.read_started();
@@ -2591,9 +2642,9 @@ pub(crate) mod tests {
         // that one stays looked at.
         let ab = ab.with(dir("b/.kept"), files(&["b/.kept/1.jpg"]));
         let source = |p: PathBuf| vec![Source { id: 1, path: p }];
-        holds(&ab.without_held(&source(dir("b"))), &["a", "b/.kept"], &["a/1.jpg", "b/.kept/1.jpg"]);
+        holds(&ab.without_held(&source(dir("b")), &[]), &["a", "b/.kept"], &["a/1.jpg", "b/.kept/1.jpg"]);
         holds(
-            &ab.without_held(&source(dir("z"))),
+            &ab.without_held(&source(dir("z")), &[]),
             &["a", "b", "b/.kept"],
             &["a/1.jpg", "b/.kept/1.jpg", "b/1.jpg", "b/2.jpg"],
         );
@@ -2630,9 +2681,9 @@ pub(crate) mod tests {
         }
         let (inside, outside) = (PathBuf::from("/a/in.cbz"), PathBuf::from("/out/side.cbz"));
         for p in [&inside, &outside] {
-            lib.bookmarks.insert(p.clone(), [3].into());
-            lib.shifts.insert(p.clone(), Default::default());
-            lib.layouts.insert(p.clone(), crate::book::Layout::from_bits(1));
+            lib.bookmarks.extend([(p.clone(), [3].into())]);
+            lib.shifts.extend([(p.clone(), Default::default())]);
+            lib.layouts.extend([(p.clone(), crate::book::Layout::from_bits(1))]);
         }
         lib.apply(snapshot(&sources, items));
         fn only<K: Clone + Ord, V>(m: &HashMap<K, V>) -> Vec<K> {
@@ -2683,6 +2734,7 @@ pub(crate) mod tests {
             recent: Vec::new(),
             shifts: HashMap::new(),
             bookmarks: HashMap::new(),
+            turns: HashMap::new(),
         }
     }
 
@@ -2703,8 +2755,8 @@ pub(crate) mod tests {
         }
         let path = |n: &str| PathBuf::from(format!("/scan-changes/{n}"));
         for n in ["gone.cbz", "old.cbz", "same.cbz"] {
-            lib.bookmarks.insert(path(n), Default::default());
-            lib.layouts.insert(path(n), crate::book::Layout::from_bits(1));
+            lib.bookmarks.extend([(path(n), Default::default())]);
+            lib.layouts.extend([(path(n), crate::book::Layout::from_bits(1))]);
             crate::turn::turn(&path(n), 1);
         }
         lib.apply_sync(&crate::db::SyncStats {
@@ -2837,7 +2889,7 @@ pub(crate) mod tests {
         let mut lib = Library::default();
         lib.apply(read());
         lib.read_started();
-        lib.read_started();
+        assert!(lib.read_started(), "it waits for what was changed before the first");
         lib.unfinish(0).unwrap();
         lib.set_rating(0, 0);
         for which in ["first", "second"] {
@@ -2887,6 +2939,7 @@ pub(crate) mod tests {
             recent: Vec::new(),
             shifts: HashMap::new(),
             bookmarks: HashMap::new(),
+            turns: HashMap::new(),
         };
         lib.set_rating(0, 5);
         lib.toggle_favorite(0);
@@ -2896,6 +2949,32 @@ pub(crate) mod tests {
         assert_eq!(lib.ratings.get(&1), Some(&5));
         assert!(lib.favorites.contains(&1) && lib.hidden.contains(&1));
         assert_eq!(lib.ratings.get(&2), None, "the stars taken away stay away");
+    }
+
+    /// So do what is kept by path. A bookmark added while a folder came in was
+    /// saved, and gone from the screen until rosier started again.
+    #[test]
+    fn what_is_kept_by_path_and_set_while_the_library_was_read_stays() {
+        let sources = vec![Source { id: 1, path: PathBuf::from("/by-path-read") }];
+        let book = Path::new("/by-path-read/a.cbz");
+        let mut lib = Library::default();
+        let before = snapshot(&sources, vec![]);
+        lib.bookmarks.set(book, Some([3].into()));
+        lib.crops.set(book, Some(true));
+        lib.shifts.set(book, Some(BookShift::default()));
+        lib.layouts.set(book, Some(crate::book::Layout::from_bits(1)));
+        crate::turn::turn(book, 1);
+        lib.apply(before);
+        let kept = |lib: &Library| {
+            let maps = [lib.bookmarks.len(), lib.crops.len(), lib.shifts.len(), lib.layouts.len()];
+            (maps, crate::turn::of(book))
+        };
+        assert_eq!(kept(&lib), ([1; 4], 1));
+        // The database has none of them at the next read.
+        assert!(lib.read_started(), "it waits until they are saved");
+        lib.apply(snapshot(&sources, vec![]));
+        assert_eq!(kept(&lib).0, [0; 4]);
+        crate::turn::forget(book);
     }
 
     #[test]

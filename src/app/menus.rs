@@ -13,6 +13,10 @@ pub(crate) enum PaneMenu {
     Fit,
     /// Book view and bookmarks.
     Book,
+    /// A book's table of contents.
+    Contents,
+    /// A page of the filmstrip.
+    Page,
     /// A video's speed.
     Speed,
     /// A video's audio and subtitles.
@@ -26,6 +30,8 @@ impl PaneMenu {
         match self {
             PaneMenu::Fit => "fit-menu",
             PaneMenu::Book => "book-menu",
+            PaneMenu::Contents => "contents-menu",
+            PaneMenu::Page => "page-menu",
             PaneMenu::Speed => "speed-menu",
             PaneMenu::Tracks => "track-menu",
             PaneMenu::More => "more-menu",
@@ -62,6 +68,9 @@ impl Rosier {
         let of_pane = self.pane_menu.is_some_and(|(ix, menu)| match menu {
             PaneMenu::Speed => self.panes.get(ix).is_some_and(|p| p.video.is_some() || p.is_animation()),
             PaneMenu::Tracks => self.panes.get(ix).is_some_and(|p| p.video.is_some()),
+            // Nor this one over another book, without a table.
+            PaneMenu::Contents => self.has_contents(ix),
+            PaneMenu::Page => self.settings.filmstrip && self.panes.get(ix).is_some_and(|p| p.book.is_some()),
             _ => true,
         });
         self.folder_menu.is_some()

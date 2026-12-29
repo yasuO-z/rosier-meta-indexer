@@ -40,6 +40,16 @@ CREATE TABLE IF NOT EXISTS item (
     mtime_ns  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS item_source ON item(source_id);
+-- The highest number of an item deleted. New ones go on from there, as another
+-- rosier may still have marks for the file that had it.
+CREATE TABLE IF NOT EXISTS last_gone (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    id  INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS item_gone AFTER DELETE ON item BEGIN
+    INSERT INTO last_gone (one, id) VALUES (1, OLD.id)
+        ON CONFLICT(one) DO UPDATE SET id = MAX(id, excluded.id);
+END;
 -- Folders inside a source that the user chose to hide (files untouched).
 CREATE TABLE IF NOT EXISTS excluded (
     path BLOB PRIMARY KEY
@@ -126,7 +136,7 @@ CREATE TABLE IF NOT EXISTS bookmark (
     PRIMARY KEY (path, page)
 );
 -- Pages of a book the user set alone in a spread, shifting the pairs after
--- them (comma separated, from 0); kept for the file of that size and
+-- them, and those to skip (comma separated, from 0); kept for the file of that size and
 -- modification time only.
 CREATE TABLE IF NOT EXISTS book_shift (
     path  BLOB PRIMARY KEY,
@@ -486,6 +496,22 @@ pub fn sources(conn: &Connection) -> Result<Vec<Source>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Which of `sources` the file or folder `path` is in.
+pub fn source_of(sources: &[Source], path: &Path) -> Option<usize> {
+    sources.iter().position(|s| path.starts_with(&s.path))
+}
+
+/// Whether file `id` of the library is not `file` but another. A name changed in
+/// case only is the same file's where the system ignores case.
+pub fn is_another(conn: &Connection, id: i64, file: &Path) -> Result<bool> {
+    let now = conn.query_row("SELECT path FROM item WHERE id = ?1", [id], |r| r.get::<_, Vec<u8>>(0)).optional()?;
+    let same = |now: &[u8]| {
+        let ignore_case = cfg!(any(windows, target_os = "macos"));
+        now == path_blob(file) || (ignore_case && scan::fold(now) == scan::fold(path_blob(file)))
+    };
+    Ok(now.is_some_and(|now| !same(&now)))
+}
+
 /// Adds `path` as a source, unless a source already holds it, as its files are
 /// then already in the library.
 pub fn add_source(conn: &Connection, path: &Path) -> Result<()> {
@@ -502,7 +528,7 @@ pub fn add_source_in(conn: &Connection, path: &Path, private: bool) -> Result<()
     let path = crate::media::canonical_or_original(path);
     let tx = conn.unchecked_transaction()?;
     let existing = sources(&tx)?;
-    if existing.iter().any(|s| path.starts_with(&s.path)) {
+    if source_of(&existing, &path).is_some() {
         if !private {
             tx.execute("UPDATE source SET private = 0 WHERE path = ?1", [path_blob(&path)])?;
             tx.commit()?;
@@ -548,6 +574,14 @@ pub fn private_elsewhere(conn: &Connection, own: &[PathBuf]) -> Result<Vec<PathB
     let mut st = conn.prepare("SELECT path FROM source WHERE private != 0")?;
     let all = st.query_map([], |r| Ok(blob_path(r.get(0)?)))?.collect::<Result<Vec<_>, _>>()?;
     Ok(all.into_iter().filter(|p| !own.contains(p)).collect())
+}
+
+/// The hidden folders, but for those inside `elsewhere`, which another rosier
+/// shows in private mode.
+pub fn excluded_here(conn: &Connection, elsewhere: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut hidden = excluded(conn)?;
+    hidden.retain(|x| !elsewhere.iter().any(|d| x.starts_with(d)));
+    Ok(hidden)
 }
 
 /// Every file that the last scans found, sorted by path.
@@ -809,33 +843,45 @@ pub struct BookShift {
     pub mtime: u64,
     pub mtime_ns: u32,
     pub pages: std::collections::BTreeSet<usize>,
+    /// Pages the book has alone that the user paired.
+    pub paired: std::collections::BTreeSet<usize>,
+    /// Pages left out when turning pages.
+    pub skipped: std::collections::BTreeSet<usize>,
 }
 
 /// The pages each book has set alone, with the size and modification time
 /// of the file they were set for.
 pub fn shifts(conn: &Connection) -> Result<HashMap<PathBuf, BookShift>> {
     let mut st = conn.prepare("SELECT path, size, mtime, mtime_ns, pages FROM book_shift")?;
-    let rows = st.query_map([], |r| {
-        let pages: String = r.get(4)?;
-        let shift = BookShift {
-            size: r.get::<_, i64>(1)? as u64,
-            mtime: r.get::<_, i64>(2)? as u64,
-            mtime_ns: r.get::<_, i64>(3)? as u32,
-            pages: pages.split(',').filter_map(|p| p.parse().ok()).collect(),
-        };
-        Ok((blob_path(r.get(0)?), shift))
-    })?;
+    let rows = st.query_map([], shift_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Remembers the pages of the book at `path` set alone. An empty set forgets
-/// them.
+/// A row of `book_shift`, its path first.
+fn shift_row(r: &rusqlite::Row) -> rusqlite::Result<(PathBuf, BookShift)> {
+    let pages: String = r.get(4)?;
+    let shift = BookShift {
+        size: r.get::<_, i64>(1)? as u64,
+        mtime: r.get::<_, i64>(2)? as u64,
+        mtime_ns: r.get::<_, i64>(3)? as u32,
+        pages: pages.split(',').filter_map(|p| p.parse().ok()).collect(),
+        paired: pages.split(',').filter_map(|p| p.strip_prefix('p')?.parse().ok()).collect(),
+        skipped: pages.split(',').filter_map(|p| p.strip_prefix('s')?.parse().ok()).collect(),
+    };
+    Ok((blob_path(r.get(0)?), shift))
+}
+
+/// Remembers the pages of the book at `path` set alone, paired or skipped. With
+/// none it forgets them. A paired one has a "p" before it and a skipped one an
+/// "s", which older versions pass over.
 pub fn set_shift(conn: &Connection, path: &Path, shift: &BookShift) -> Result<()> {
-    if shift.pages.is_empty() {
+    if shift.pages.is_empty() && shift.paired.is_empty() && shift.skipped.is_empty() {
         conn.execute("DELETE FROM book_shift WHERE path = ?1", [path_blob(path)])?;
         return Ok(());
     }
-    let pages = shift.pages.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+    let paired = shift.paired.iter().map(|p| format!("p{p}"));
+    let skipped = shift.skipped.iter().map(|p| format!("s{p}"));
+    let pages = shift.pages.iter().map(usize::to_string).chain(paired).chain(skipped).collect::<Vec<_>>().join(",");
     conn.execute(
         "INSERT INTO book_shift (path, size, mtime, mtime_ns, pages) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
@@ -843,6 +889,46 @@ pub fn set_shift(conn: &Connection, path: &Path, shift: &BookShift) -> Result<()
         params![path_blob(path), shift.size as i64, shift.mtime as i64, i64::from(shift.mtime_ns), pages],
     )?;
     Ok(())
+}
+
+/// Saves what the user changed in the pages of the book at `path`, from `was` to
+/// `now`. What another rosier changed in them since stays.
+pub fn change_shift(conn: &Connection, path: &Path, was: &BookShift, now: &BookShift) -> Result<()> {
+    let of = |s: &BookShift| (s.size, s.mtime, s.mtime_ns);
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // Another file is under the name by now, and has pages of its own.
+    let there = tx
+        .query_row("SELECT size, mtime, mtime_ns FROM item WHERE path = ?1", [path_blob(path)], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, u32>(2)?))
+        })
+        .optional()?;
+    if there.is_some_and(|there| there != of(now)) {
+        return Ok(());
+    }
+    let empty = || BookShift { size: now.size, mtime: now.mtime, mtime_ns: now.mtime_ns, ..Default::default() };
+    let kept = tx
+        .query_row(
+            "SELECT path, size, mtime, mtime_ns, pages FROM book_shift WHERE path = ?1",
+            [path_blob(path)],
+            shift_row,
+        )
+        .optional()?;
+    let mut kept = kept.map_or_else(empty, |(_, shift)| shift);
+    // Those of the file that was there before are no longer its own.
+    if of(&kept) != of(now) {
+        kept = now.clone();
+    }
+    let sets: [fn(&mut BookShift) -> &mut std::collections::BTreeSet<usize>; 3] =
+        [|s| &mut s.pages, |s| &mut s.paired, |s| &mut s.skipped];
+    let (mut was, mut now) = (was.clone(), now.clone());
+    for set in sets {
+        let (was, now) = (set(&mut was), set(&mut now));
+        let kept = set(&mut kept);
+        kept.retain(|p| now.contains(p) || !was.contains(p));
+        kept.extend(now.difference(was));
+    }
+    set_shift(&tx, path, &kept)?;
+    Ok(tx.commit()?)
 }
 
 /// When each picture was taken (0 for those without a date), by item id.
@@ -1282,33 +1368,48 @@ pub fn set_duration(conn: &Connection, item_id: i64, duration: f64) -> Result<()
 }
 
 /// Saves where the user is in a video or a book (0 at its end), and whether it
-/// was watched or read to its end.
+/// was watched or read to its end. One finished in another rosier stays so (see
+/// [`set_unfinished`]).
 pub fn set_position(conn: &Connection, item_id: i64, w: &Watch) -> Result<()> {
     conn.execute(
         "INSERT INTO watch (item_id, duration, position, at, finished) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(item_id) DO UPDATE SET
              duration = COALESCE(excluded.duration, watch.duration),
-             position = excluded.position, at = excluded.at, finished = excluded.finished",
+             position = excluded.position, at = excluded.at,
+             finished = MAX(excluded.finished, watch.finished)",
         params![item_id, w.duration, w.position, w.at, w.finished],
     )?;
+    Ok(())
+}
+
+/// Takes the mark of a finished video or book off.
+pub fn set_unfinished(conn: &Connection, item_id: i64) -> Result<()> {
+    conn.execute("UPDATE watch SET finished = 0 WHERE item_id = ?1", [item_id])?;
     Ok(())
 }
 
 /// Watch profiles of the videos, by item id.
 pub fn heat(conn: &Connection) -> Result<HashMap<i64, Vec<f32>>> {
     let mut st = conn.prepare("SELECT item_id, bins FROM heat")?;
-    let rows = st.query_map([], |r| {
-        let b: Vec<u8> = r.get(1)?;
-        let bins = b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-        Ok((r.get(0)?, bins))
-    })?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, bins_of(&r.get::<_, Vec<u8>>(1)?))))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+fn bins_of(blob: &[u8]) -> Vec<f32> {
+    blob.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+/// Saves the watch profile of a video. What was watched of it in another rosier
+/// since stays.
 pub fn set_heat(conn: &Connection, item_id: i64, bins: &[f32]) -> Result<()> {
-    let b: Vec<u8> = bins.iter().flat_map(|v| v.to_le_bytes()).collect();
-    conn.execute("INSERT OR REPLACE INTO heat (item_id, bins) VALUES (?1, ?2)", params![item_id, b])?;
-    Ok(())
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let kept =
+        tx.query_row("SELECT bins FROM heat WHERE item_id = ?1", [item_id], |r| r.get::<_, Vec<u8>>(0)).optional()?;
+    let kept = kept.map(|b| bins_of(&b)).filter(|k| k.len() == bins.len());
+    let most = |(i, v): (usize, &f32)| kept.as_ref().map_or(*v, |k| v.max(k[i]));
+    let b: Vec<u8> = bins.iter().enumerate().map(most).flat_map(f32::to_le_bytes).collect();
+    tx.execute("INSERT OR REPLACE INTO heat (item_id, bins) VALUES (?1, ?2)", params![item_id, b])?;
+    Ok(tx.commit()?)
 }
 
 /// A-B loops of the videos, by item id.
@@ -1967,9 +2068,19 @@ pub fn forget_private_source(conn: &Connection, path: &Path) -> Result<()> {
     })
 }
 
+/// The tables of what the user set for a file and is kept by its path (see
+/// `by_path::ByPath`). A renamed file takes it along, and a folder added in
+/// private mode leaves none of it.
+const BY_PATH: [&str; 5] = ["turn", "bookmark", "book_layout", "book_shift", "book_crop"];
+
+/// Those of `BY_PATH` that a new file under a deleted one's name starts
+/// without. The way to read a book stays with the name. The pages set alone
+/// carry the file's size and time, and count for that file only.
+const OF_THE_FILE: [&str; 3] = ["turn", "bookmark", "book_crop"];
+
 /// Deletes what is kept by path of the folder at `path` and of all in it.
 fn forget_kept_by_path(conn: &Connection, path: &Path) -> Result<()> {
-    for table in ["turn", "bookmark", "book_layout", "book_shift", "book_crop"] {
+    for table in BY_PATH {
         delete_in(conn, table, path)?;
     }
     Ok(())
@@ -1995,6 +2106,13 @@ fn all_or_nothing(conn: &Connection, f: impl FnOnce() -> Result<()>) -> Result<(
     }
     conn.execute_batch("RELEASE all_or_nothing")?;
     done
+}
+
+/// Has the next file take the number of one that went, as with a rosier up to
+/// 0.23 on the same library.
+#[cfg(test)]
+pub fn give_numbers_again(conn: &Connection) {
+    conn.execute_batch("DELETE FROM last_gone").unwrap();
 }
 
 #[cfg(test)]
@@ -2267,6 +2385,27 @@ mod tests {
         forget_private_sources(&c).unwrap();
         assert_eq!(layouts(&c).unwrap().into_keys().collect::<Vec<_>>(), vec![beside.clone()]);
         assert_eq!(crops(&c).unwrap().into_keys().collect::<Vec<_>>(), vec![beside]);
+    }
+
+    /// Pages set alone, paired and skipped come back as they were, and with none left
+    /// the row goes.
+    #[test]
+    fn pages_set_alone_and_paired_are_kept() {
+        let (_d, c) = tmpdb();
+        let book = Path::new("/books/a.cbz");
+        let (pages, paired, skipped) = ([1, 12].into(), [3].into(), [0, 40].into());
+        let mut shift = BookShift { size: 7, mtime: 8, mtime_ns: 9, pages, paired, skipped };
+        set_shift(&c, book, &shift).unwrap();
+        assert_eq!(shifts(&c).unwrap()[book], shift);
+        shift.pages.clear();
+        set_shift(&c, book, &shift).unwrap();
+        assert_eq!(shifts(&c).unwrap()[book], shift);
+        shift.paired.clear();
+        set_shift(&c, book, &shift).unwrap();
+        assert_eq!(shifts(&c).unwrap()[book], shift);
+        shift.skipped.clear();
+        set_shift(&c, book, &shift).unwrap();
+        assert!(shifts(&c).unwrap().is_empty());
     }
 
     /// Taken out of the library by hand, a private folder leaves nothing either.
@@ -2549,33 +2688,6 @@ mod tests {
         assert_eq!(dated(&c), ["c.nef", "d.orf"]);
         undated(&c);
         assert_eq!(dated(&open(&d.0.join("t.db")).unwrap()).len(), 4, "once");
-    }
-
-    /// A PNG noted without a prompt before the pixels were read too is looked at
-    /// again, once.
-    #[test]
-    fn pngs_without_a_prompt_are_looked_at_again() {
-        let (d, mut c) = tmpdb();
-        let folder = d.0.join("media");
-        std::fs::create_dir_all(&folder).unwrap();
-        for file in ["a.PNG", "b.jpg", "c.png"] {
-            std::fs::write(folder.join(file), b"x").unwrap();
-        }
-        add_source(&c, &folder).unwrap();
-        let src = sources(&c).unwrap().remove(0);
-        sync_source(&mut c, &src).unwrap();
-        let note = |c: &Connection| {
-            for e in present_items(c).unwrap() {
-                let text = if e.path.ends_with("c.png") { "an owl" } else { "" };
-                assert!(set_prompt_if_unchanged(c, &e, text).unwrap());
-            }
-        };
-        note(&c);
-        c.execute_batch("PRAGMA user_version = 1").unwrap();
-        let c = open(&d.0.join("t.db")).unwrap();
-        assert_eq!(prompts(&c).unwrap().len(), 2);
-        note(&c);
-        assert_eq!(prompts(&open(&d.0.join("t.db")).unwrap()).unwrap().len(), 3, "once");
     }
 
     /// Only the last opened are kept, and an older time does not take a
@@ -3202,5 +3314,97 @@ mod tests {
         assert!(usage.iter().any(|u| u.name.as_deref() == Some("detail.safetensors") && u.source == "ComfyUI"));
         assert!(!usage.iter().any(|u| u.name.as_deref() == Some("nsfw_model")));
         assert!(!usage.iter().any(|u| u.name.as_deref() == Some("excluded_model")));
+    }
+
+    /// A number SQLite gave to another file after the first one was taken out is told
+    /// from the file it was.
+    #[test]
+    fn a_number_that_went_to_another_file_is_told() {
+        let dir = TempDir::new("numbers");
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(dir.join(sub).join("1.jpg"), b"x").unwrap();
+        }
+        let mut conn = open(&dir.join("r.db")).unwrap();
+        let add = |conn: &mut Connection, sub: &str| {
+            add_source(conn, &dir.join(sub)).unwrap();
+            let s = sources(conn).unwrap().pop().unwrap();
+            sync_source(conn, &s).unwrap();
+            present_items(conn).unwrap().remove(0)
+        };
+        let a = add(&mut conn, "a");
+        assert!(!is_another(&conn, a.id, &a.path).unwrap());
+        let source = sources(&conn).unwrap()[0].id;
+        remove_source(&conn, source).unwrap();
+        // As a rosier up to 0.23 does.
+        give_numbers_again(&conn);
+        let b = add(&mut conn, "b");
+        assert_eq!(a.id, b.id);
+        assert!(is_another(&conn, a.id, &a.path).unwrap());
+    }
+
+    /// A new file never gets the number of one that went. Another rosier that
+    /// has the library open would give it the stars and favorites of that one.
+    #[test]
+    fn a_number_is_given_to_one_file_only() {
+        let dir = TempDir::new("numbers-once");
+        for sub in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::write(dir.join(sub).join("1.jpg"), b"x").unwrap();
+        }
+        let mut conn = open(&dir.join("r.db")).unwrap();
+        for sub in ["a", "b"] {
+            add_source(&conn, &dir.join(sub)).unwrap();
+        }
+        let all = sources(&conn).unwrap();
+        all.iter().for_each(|s| drop(sync_source(&mut conn, s).unwrap()));
+        let last = present_items(&conn).unwrap().iter().map(|e| e.id).max().unwrap();
+        // Each way out and in: with its folder, over a deleted name, and one
+        // file on its own.
+        remove_source(&conn, all[1].id).unwrap();
+        std::fs::write(dir.join("a/2.jpg"), b"x").unwrap();
+        sync_source(&mut conn, &all[0]).unwrap();
+        let second = present_items(&conn).unwrap().iter().map(|e| e.id).max().unwrap();
+        assert!(second > last, "{second} after {last}");
+        std::fs::remove_file(dir.join("a/2.jpg")).unwrap();
+        sync_source(&mut conn, &all[0]).unwrap();
+        std::fs::write(dir.join("a/2.jpg"), b"another").unwrap();
+        assert!(add_file(&conn, &all[0].path.join("2.jpg")).unwrap());
+        let third = present_items(&conn).unwrap().iter().map(|e| e.id).max().unwrap();
+        assert!(third > second, "{third} after {second}");
+    }
+
+    /// The parts of a video watched in two rosiers add up to what either saw.
+    #[test]
+    fn the_parts_watched_elsewhere_stay() {
+        let (_d, c) = tmpdb();
+        c.execute_batch(
+            "INSERT INTO source (id, path, added) VALUES (1, x'2f', 0);
+             INSERT INTO item (id, source_id, path, kind, size, mtime) VALUES (1, 1, x'2f61', 1, 1, 1);",
+        )
+        .unwrap();
+        set_heat(&c, 1, &[0.0, 2.0, 5.0]).unwrap();
+        set_heat(&c, 1, &[1.0, 3.0, 0.0]).unwrap();
+        assert_eq!(heat(&c).unwrap()[&1], [1.0, 3.0, 5.0]);
+    }
+
+    /// A change of pages saved late, for the book that was under the name before,
+    /// leaves the pages of the one there now.
+    #[test]
+    fn a_late_change_of_pages_is_not_for_another_book() {
+        let (_d, c) = tmpdb();
+        c.execute_batch(
+            "INSERT INTO source (id, path, added) VALUES (1, x'2f', 0);
+             INSERT INTO item (id, source_id, path, kind, size, mtime) VALUES (1, 1, x'2f61', 2, 20, 2);",
+        )
+        .unwrap();
+        let book = Path::new("/a");
+        let of = |size, mtime, page| BookShift { size, mtime, skipped: [page].into(), ..Default::default() };
+        let none = |s: &BookShift| BookShift { skipped: Default::default(), ..s.clone() };
+        let now = of(20, 2, 4);
+        change_shift(&c, book, &none(&now), &now).unwrap();
+        let late = of(10, 1, 2);
+        change_shift(&c, book, &none(&late), &late).unwrap();
+        assert_eq!(shifts(&c).unwrap()[book], now);
     }
 }

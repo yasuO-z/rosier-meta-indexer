@@ -278,14 +278,16 @@ fn regression_a_length_read_from_a_file_since_replaced_is_not_kept(cx: &mut Test
     h.update(|r, cx| {
         let mut was = r.lib.entries[0].clone();
         was.size += 1;
-        let id = was.id;
-        r.apply_probes(vec![(was.clone(), None)], cx);
-        assert!(!r.probe_failed.contains(&id), "the file there now is read again");
-        r.apply_probes(vec![(was, Some(12.0))], cx);
+        r.apply_probes(vec![(was.clone(), Err(false))], cx);
+        assert!(
+            r.reading.failed.to_read(crate::app::readers::Part::Length, &r.lib.entries[0]),
+            "the file there now is read again"
+        );
+        r.apply_probes(vec![(was, Ok(12.0))], cx);
         assert_ne!(r.lib.duration(0), Some(12.0), "nor the old file's length kept for it");
         // An answer for the file as it is now is kept.
         let now = r.lib.entries[0].clone();
-        r.apply_probes(vec![(now, Some(7.0))], cx);
+        r.apply_probes(vec![(now, Ok(7.0))], cx);
         assert_eq!(r.lib.duration(0), Some(7.0));
     });
 }
@@ -389,9 +391,12 @@ fn regression_late_prefetch_cannot_fill_another_files_slot(cx: &mut TestAppConte
     assert!(h.wait_frame(0));
     h.update(|r, cx| remove_from_library(r, &src.join("b.png"), cx));
     assert!(h.wait_for(|r| r.panes[0].is_ready(1).then_some(())).is_some());
-    let completed = h.read(|r| r.test_prefetch_completed);
+    let completed = h.read(|r| r.test_decode_completed.get("prefetch").copied().unwrap_or(0));
     tx.close();
-    assert!(h.wait_for(|r| (r.test_prefetch_completed > completed).then_some(())).is_some());
+    assert!(
+        h.wait_for(|r| (r.test_decode_completed.get("prefetch").copied().unwrap_or(0) > completed).then_some(()))
+            .is_some()
+    );
     h.keys("right");
     let read = crate::thumb::decode_image(
         &crate::library::tests::entry(3, src.join("c.png").to_str().unwrap(), crate::media::Kind::Image, 1, 1),
@@ -542,7 +547,7 @@ fn a_pane_emptied_during_a_full_size_decode_is_done(cx: &mut TestAppContext) {
         r.set_scope(Scope::Folder(path.parent().unwrap().to_path_buf()), cx);
         r.test_gates.insert("full_res", rx);
         r.play_in_pane(1, i, cx);
-        r.panes[1].items = vec![i];
+        r.panes[1].queue_for_test().items = vec![i];
     });
     assert!(h.wait_frame(1));
     h.update(|r, cx| r.toggle_actual_size(1, cx));
@@ -598,8 +603,8 @@ fn regression_a_rescan_keeps_a_shuffled_lists_order(cx: &mut TestAppContext) {
     h.update(|r, _| {
         let p = &mut r.panes[0];
         p.shuffle = true;
-        p.unshuffled = Some(p.items.clone());
-        p.items = shuffled.clone();
+        p.queue_for_test().unshuffled = Some(p.items.clone());
+        p.queue_for_test().items = shuffled.clone();
     });
     // Something changes elsewhere in the library.
     h.update(|r, cx| {
@@ -631,12 +636,12 @@ fn a_rescan_keeps_a_shuffled_folders_order(cx: &mut TestAppContext) {
     let shuffled = h.update(|r, _| {
         let folder = r.lib.items_for(r.panes[0].source.as_ref().unwrap());
         let p = &mut r.panes[0];
-        p.items = folder;
-        p.pos = p.items.iter().position(|&k| k == img).unwrap();
+        p.queue_for_test().items = folder;
+        p.queue_for_test().pos = p.items.iter().position(|&k| k == img).unwrap();
         p.listed = false;
         p.shuffle = true;
-        p.unshuffled = Some(p.items.clone());
-        p.items.reverse();
+        p.queue_for_test().unshuffled = Some(p.items.clone());
+        p.queue_for_test().items.reverse();
         p.items.iter().filter_map(|&k| r.lib.path(k)).map(Path::to_path_buf).collect::<Vec<_>>()
     });
     let added = src.join("trip/img_9.jpg");
@@ -674,9 +679,9 @@ fn a_rescan_moves_a_long_list_without_searching_for_each_file(cx: &mut TestAppCo
         entries.sort_by(|a, b| crate::media::natural_cmp(&a.path, &b.path));
         r.lib.set_index(crate::library::Index::build(&r.lib.sources, entries.clone()));
         let p = &mut r.panes[0];
-        p.items = (0..entries.len()).rev().collect();
+        p.queue_for_test().items = (0..entries.len()).rev().collect();
         p.listed = true;
-        p.pos = p.items.iter().position(|&i| entries[i].path == img).unwrap();
+        p.queue_for_test().pos = p.items.iter().position(|&i| entries[i].path == img).unwrap();
         // One file at the front goes: every place moves up.
         let index = crate::library::Index::build(&r.lib.sources, entries[1..].to_vec());
         crate::media::COMPARES.set(0);
@@ -947,4 +952,195 @@ fn regression_a_scan_with_another_queued_still_shows_its_files(cx: &mut TestAppC
     });
     assert!(h.wait_for(|r| (!r.indexing).then_some(())).is_some());
     assert!(h.read(|r| r.lib.find(&src.join("trip/new.jpg")).is_some()), "the new file shows");
+}
+
+/// The names of the files pane 0 goes through.
+fn way_of(h: &mut Harness) -> Vec<String> {
+    h.read(|r| {
+        let name = |&i: &usize| r.lib.path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        r.panes[0].items.iter().map(name).collect()
+    })
+}
+
+/// Five pictures, the third opened from the library.
+fn opened_from_the_library(cx: &mut TestAppContext, name: &str) -> (Harness, PathBuf) {
+    let dir = TempDir::new(name);
+    let src = dir.0.join("Pictures");
+    for k in 1..=5u8 {
+        picture(&src.join(format!("p{k}.png")), 20, 20, k);
+    }
+    let mut h = Harness::open_in(cx, dir, vec![src]);
+    let src = h.read(|r| r.lib.sources[0].path.clone());
+    let third = src.join("p3.png");
+    let i = h.wait_for(|r| r.lib.find(&third).filter(|_| !r.indexing)).unwrap();
+    h.update(|r, cx| r.open(i, cx));
+    assert!(h.wait_frame(0));
+    assert!(h.read(|r| r.panes[0].listed));
+    (h, src)
+}
+
+fn read_again(h: &mut Harness, files: usize) {
+    h.update(|r, cx| r.rescan(cx));
+    assert!(h.wait_for(|r| (!r.indexing && r.lib.entries.len() == files).then_some(())).is_some());
+}
+
+/// A pane opened from the library takes in a file that arrives, or is put
+/// back, in the library's order. What it shows stays.
+#[gpui::test]
+fn a_new_file_joins_the_list_opened_from_the_library(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "joins-list");
+    let on = |r: &Rosier| r.panes[0].current().and_then(|i| r.lib.path(i)).map(Path::to_path_buf);
+    picture(&src.join("p2b.png"), 20, 20, 9);
+    picture(&src.join("p9.png"), 20, 20, 10);
+    picture(&src.join("a.png"), 20, 20, 11);
+    read_again(&mut h, 8);
+    assert_eq!(way_of(&mut h), ["a.png", "p1.png", "p2.png", "p2b.png", "p3.png", "p4.png", "p5.png", "p9.png"]);
+    assert_eq!(h.read(on), Some(src.join("p3.png")));
+    // Taken away and put back under its name.
+    std::fs::rename(src.join("p4.png"), h._dir.0.join("away")).unwrap();
+    read_again(&mut h, 7);
+    std::fs::rename(h._dir.0.join("away"), src.join("p4.png")).unwrap();
+    read_again(&mut h, 8);
+    h.keys("right");
+    assert_eq!(h.read(on), Some(src.join("p4.png")));
+}
+
+/// Once the library lists something else, what a pane goes through is no
+/// longer its list, and stays as it was.
+#[gpui::test]
+fn a_new_file_leaves_a_list_the_library_left_alone(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "left-list");
+    h.update(|r, cx| r.search.update(cx, |s, cx| s.set_text("p", cx)));
+    let before = way_of(&mut h);
+    h.update(|r, cx| r.search.update(cx, |s, cx| s.set_text("p1", cx)));
+    picture(&src.join("p10.png"), 20, 20, 9);
+    read_again(&mut h, 6);
+    assert_eq!(way_of(&mut h), before);
+}
+
+/// In a random order, a new file comes after the others, and in its place once
+/// shuffle is off.
+#[gpui::test]
+fn a_new_file_comes_last_in_a_shuffled_list(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "shuffled-list");
+    h.update(|r, _| {
+        let p = &mut r.panes[0];
+        p.shuffle = true;
+        let q = p.queue_for_test();
+        q.unshuffled = Some(q.items.clone());
+        q.items.reverse();
+    });
+    picture(&src.join("p2b.png"), 20, 20, 9);
+    read_again(&mut h, 6);
+    assert_eq!(way_of(&mut h), ["p5.png", "p4.png", "p3.png", "p2.png", "p1.png", "p2b.png"]);
+    let list = h.read(|r| {
+        let name = |&i: &usize| r.lib.path(i).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        r.panes[0].unshuffled.as_ref().unwrap().iter().map(name).collect::<Vec<_>>()
+    });
+    assert_eq!(list, ["p1.png", "p2.png", "p2b.png", "p3.png", "p4.png", "p5.png"]);
+}
+
+/// A pane put away in a smaller split takes it in too.
+#[gpui::test]
+fn a_new_file_joins_the_list_of_a_pane_put_away(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "away-list");
+    let i = h.read(|r| r.panes[0].current().unwrap());
+    h.keys("2");
+    h.update(|r, cx| {
+        r.go_browse(None, cx);
+        r.play_in_pane(1, i, cx);
+    });
+    h.keys("1");
+    assert_eq!(h.read(|r| r.set_aside.len()), 1);
+    picture(&src.join("p2b.png"), 20, 20, 9);
+    read_again(&mut h, 6);
+    h.keys("2");
+    let lists = h.read(|r| r.panes.iter().map(|p| (p.listed, p.items.len())).collect::<Vec<_>>());
+    assert_eq!(lists, [(true, 6), (true, 6)]);
+}
+
+/// The favorites opened stay favorites, also while the whole library listed the
+/// same files.
+#[gpui::test]
+fn a_new_file_leaves_a_list_of_favorites_alone(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "favorites-list");
+    h.update(|r, cx| {
+        for i in 0..r.lib.entries.len() {
+            r.toggle_favorite(i, cx);
+        }
+        r.go_browse(None, cx);
+        r.set_scope(Scope::Favorites, cx);
+        r.open(r.shown[0], cx);
+        r.go_browse(None, cx);
+        r.set_scope(Scope::All, cx);
+    });
+    assert_eq!(h.read(|r| r.panes[0].source.clone()), Some(crate::pane::PaneSource::Favorites));
+    picture(&src.join("p9.png"), 20, 20, 9);
+    read_again(&mut h, 6);
+    assert_eq!(way_of(&mut h).len(), 5);
+}
+
+/// Under the filter by shape a new file joins once its shape is known.
+#[gpui::test]
+fn a_new_file_joins_a_filtered_list_with_its_shape(cx: &mut TestAppContext) {
+    use crate::library::Orientation;
+    let dir = TempDir::new("shapes-list");
+    let src = dir.0.join("Pictures");
+    for k in 1..=3u8 {
+        picture(&src.join(format!("p{k}.png")), 40, 20, k);
+    }
+    let mut h = Harness::open_in(cx, dir, vec![src]);
+    let src = h.read(|r| r.lib.sources[0].path.clone());
+    h.update(|r, cx| {
+        r.orientation = Orientation::Wide;
+        r.read_shapes(cx);
+    });
+    assert!(h.wait_for(|r| (r.shown.len() == 3).then_some(())).is_some());
+    h.update(|r, cx| r.open(r.shown[0], cx));
+    assert_eq!(way_of(&mut h).len(), 3);
+    picture(&src.join("p2b.png"), 60, 20, 9);
+    picture(&src.join("tall.png"), 20, 60, 9);
+    read_again(&mut h, 5);
+    assert!(h.wait_for(|r| (r.shown.len() == 4).then_some(())).is_some());
+    h.settle();
+    assert_eq!(way_of(&mut h), ["p1.png", "p2.png", "p2b.png", "p3.png"]);
+}
+
+/// A file new to a list read as pages moves the pairs along, and the next step
+/// shows no page again.
+#[gpui::test]
+fn a_new_file_moves_the_pairs_along(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "pairs-list");
+    let two = crate::book::Layout { spread: true, ..Default::default() };
+    h.update(|r, cx| r.set_layout(0, Some(two), cx));
+    let pair = |h: &mut Harness| {
+        assert!(h.wait_for(|r| r.panes[0].on_screen().then_some(())).is_some());
+        h.read(|r| {
+            let name = |e: &crate::media::Entry| e.path.file_name().unwrap().to_string_lossy().into_owned();
+            r.book_view(0).unwrap().0.iter().map(name).collect::<Vec<_>>()
+        })
+    };
+    let first = pair(&mut h);
+    assert_eq!(first.len(), 2);
+    picture(&src.join("a.png"), 20, 20, 9);
+    read_again(&mut h, 6);
+    let now = pair(&mut h);
+    h.update(|r, cx| r.step_by_hand(0, 1, cx));
+    let next = pair(&mut h);
+    assert!(next.iter().all(|name| !now.contains(name)), "{now:?}, then {next:?}");
+}
+
+/// A file hidden with Delete comes back behind the one it was behind, though
+/// another joined the list before it meanwhile.
+#[gpui::test]
+fn a_hidden_file_comes_back_in_its_place_after_a_new_one(cx: &mut TestAppContext) {
+    let (mut h, src) = opened_from_the_library(cx, "hidden-list");
+    h.keys("delete");
+    assert_eq!(way_of(&mut h), ["p1.png", "p2.png", "p4.png", "p5.png"]);
+    picture(&src.join("a.png"), 20, 20, 9);
+    picture(&src.join("p4b.png"), 20, 20, 10);
+    read_again(&mut h, 7);
+    assert_eq!(way_of(&mut h), ["a.png", "p1.png", "p2.png", "p4.png", "p4b.png", "p5.png"]);
+    h.keys("ctrl-z");
+    assert_eq!(way_of(&mut h), ["a.png", "p1.png", "p2.png", "p3.png", "p4.png", "p4b.png", "p5.png"]);
 }

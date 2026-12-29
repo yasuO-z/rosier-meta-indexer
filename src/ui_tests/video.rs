@@ -582,6 +582,7 @@ fn a_video_keeps_its_ab_loop(cx: &mut TestAppContext) {
     open(&mut h, &clip);
     assert_eq!(h.read(state), (None, marks));
     let mut other = std::fs::read(&clip).unwrap();
+    *other.last_mut().unwrap() ^= 1;
     other.push(0);
     std::fs::write(&clip, other).unwrap();
     h.update(|r, cx| r.rescan(cx));
@@ -796,7 +797,7 @@ fn video_lengths_are_read_together_and_kept(cx: &mut TestAppContext) {
     h.update(|r, cx| r.rescan(cx));
     let all = |r: &Rosier| movies.iter().all(|m| r.lib.find(m).is_some_and(|i| r.lib.duration(i).is_some()));
     assert!(h.wait_for(|r| all(r).then_some(())).is_some(), "every length is read");
-    assert!(h.wait_for(|r| (!r.probing).then_some(())).is_some());
+    assert!(h.wait_for(|r| (!r.reading.lengths).then_some(())).is_some());
     let mut h = h.restart(cx);
     assert!(h.read(|r| r.lib.without_duration().is_empty()), "kept in the database");
     assert!(h.read(all));
@@ -1269,7 +1270,7 @@ fn regression_failed_seek_preview_waits_for_pointer_movement(cx: &mut TestAppCon
             &[],
             vec![crate::library::tests::entry(1, "/missing.webm", crate::media::Kind::Video, 1, 1)],
         ));
-        r.panes[0].items = vec![0];
+        r.panes[0].queue_for_test().items = vec![0];
         r.panes[0].time = (0.0, 60.0);
         r.hover_seek(0, Some(0.5), cx);
     });
@@ -1402,6 +1403,7 @@ fn regression_a_video_written_over_while_playing_records_nothing_for_the_new_fil
     assert!(h.wait_frame(0));
     // The file on disk is another one now (another size).
     h.update(|r, cx| {
+        r.panes[0].video_tail = None;
         r.replace_library(
             |lib| {
                 let mut items = lib.entries.to_vec();
@@ -1468,4 +1470,155 @@ fn a_frame_step_at_the_end_does_not_play_on(cx: &mut TestAppContext) {
         h.update(|r, cx| r.tick(cx));
     }
     assert!(h.read(|r| r.screen == Screen::Browse && paused(r)));
+}
+
+/// A minute-long video named `name` in the library, playing in pane 0. None
+/// without libmpv.
+pub(super) fn a_long_video(cx: &mut TestAppContext, name: &str) -> Option<(Harness, PathBuf)> {
+    if !crate::mpv::can_load() {
+        eprintln!("libmpv not found: skipped");
+        return None;
+    }
+    let mut h = Harness::open(cx, true);
+    let film = h.read(|r| r.lib.sources[0].path.join(name));
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/screens/replaced/long.webm"), &film).unwrap();
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&film).filter(|_| !r.indexing)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    assert!(h.wait_frame(0));
+    Some((h, film))
+}
+
+/// Pauses the video of pane `ix` and takes it to `to` seconds.
+pub(super) fn stand_at(h: &mut Harness, ix: usize, to: f64) {
+    h.update(|r, _| {
+        let p = &mut r.panes[ix];
+        p.paused = true;
+        let v = p.video.as_ref().unwrap();
+        v.set_paused(true);
+        v.seek(to - v.status().0);
+    });
+    let there = h.wait_for(|r| ((r.panes[ix].video.as_ref()?.status().0 - to).abs() < 1.5).then_some(()));
+    assert!(there.is_some(), "it never gets to {to} s");
+}
+
+pub(super) fn kept_place(h: &mut Harness, film: &Path) -> Option<f64> {
+    h.read(|r| r.lib.watch.get(&r.lib.entries[r.lib.find(film)?].id).map(|w| w.position))
+}
+
+/// A video opened before private mode and sought in it keeps the place it had,
+/// until it plays on in public.
+#[gpui::test]
+fn a_video_sought_in_private_mode_keeps_its_place(cx: &mut TestAppContext) {
+    let Some((mut h, film)) = a_long_video(cx, "film.webm") else { return };
+    stand_at(&mut h, 0, 10.0);
+    h.update(|r, cx| r.tick(cx));
+    let before = kept_place(&mut h, &film).unwrap();
+    assert!((before - 10.0).abs() < 2.0);
+    h.keys("ctrl-shift-n");
+    stand_at(&mut h, 0, 40.0);
+    h.update(|r, cx| r.tick(cx));
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| {
+        r.tick(cx);
+        r.note_video_places();
+    });
+    assert_eq!(kept_place(&mut h, &film), Some(before));
+    // On from there it counts again.
+    stand_at(&mut h, 0, 45.0);
+    h.update(|r, cx| r.tick(cx));
+    assert!((kept_place(&mut h, &film).unwrap() - 45.0).abs() < 2.0);
+}
+
+/// A video written over while it plays starts from its beginning when its pane
+/// comes back to a larger split. It began where the old one was.
+#[gpui::test]
+fn a_video_written_over_does_not_come_back_at_the_old_place(cx: &mut TestAppContext) {
+    let Some((mut h, film)) = a_long_video(cx, "film.webm") else { return };
+    h.keys("2");
+    let i = h.read(|r| r.lib.find(&film)).unwrap();
+    h.update(|r, cx| r.play_in_pane(1, i, cx));
+    assert!(h.wait_frame(1));
+    stand_at(&mut h, 1, 30.0);
+    let was = h.read(|r| r.lib.entries[i].size);
+    let mut longer = std::fs::read(&film).unwrap();
+    *longer.last_mut().unwrap() ^= 1;
+    longer.extend([0; 64]);
+    std::fs::write(&film, longer).unwrap();
+    h.update(|r, cx| r.rescan(cx));
+    assert!(h.wait_for(|r| (!r.indexing && r.lib.entries[r.lib.find(&film)?].size != was).then_some(())).is_some());
+    h.update(|r, cx| {
+        r.set_focus(0);
+        r.set_split(1, cx);
+        r.set_split(2, cx);
+    });
+    assert!(h.wait_for(|r| (r.panes[1].on_screen() && r.panes[1].video.is_some()).then_some(())).is_some());
+    let at = h.wait_for(|r| r.panes[1].video.as_ref().map(|v| v.status()).filter(|s| s.1 > 0.0)).unwrap().0;
+    assert!(at < 10.0, "it starts at {at} s");
+}
+
+/// A video renamed in case only while it plays goes on having its place kept.
+#[gpui::test]
+fn a_video_renamed_in_case_has_its_place_kept(cx: &mut TestAppContext) {
+    let Some((mut h, film)) = a_long_video(cx, "film.webm") else { return };
+    let renamed = film.with_file_name("Film.webm");
+    h.update(|r, cx| {
+        r.replace_library(
+            |lib| {
+                let mut entries = lib.entries.to_vec();
+                entries.iter_mut().filter(|e| e.path == film).for_each(|e| e.path.clone_from(&renamed));
+                entries.sort_by(|a, b| crate::media::natural_cmp(&a.path, &b.path));
+                lib.set_index(crate::library::Index::build(&lib.sources, entries));
+            },
+            cx,
+        );
+    });
+    assert_eq!(
+        h.read(|r| r.panes[0].current().and_then(|i| r.lib.path(i)).map(Path::to_path_buf)),
+        Some(renamed.clone())
+    );
+    stand_at(&mut h, 0, 20.0);
+    h.update(|r, cx| r.tick(cx));
+    assert!(kept_place(&mut h, &renamed).is_some_and(|at| (at - 20.0).abs() < 2.0));
+}
+
+/// Page Up a few seconds into a chapter goes back to its start, and says so.
+#[gpui::test]
+fn page_up_names_the_chapter_it_goes_to(cx: &mut TestAppContext) {
+    if !crate::mpv::can_load() {
+        eprintln!("libmpv not found: skipped");
+        return;
+    }
+    let mut h = Harness::open(cx, true);
+    let film = h.read(|r| r.lib.sources[0].path.join("tracks.mkv"));
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracks.mkv"), &film).unwrap();
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&film).filter(|_| !r.indexing)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    assert!(h.wait_for(|r| (r.panes[0].video.as_ref()?.chapters().len() > 1).then_some(())).is_some());
+    let marks = h.read(|r| r.panes[0].video.as_ref().unwrap().chapters());
+    stand_at(&mut h, 0, marks[1] + 8.0);
+    h.keys("pageup");
+    let said = h.read(|r| r.note_over(0)).unwrap();
+    assert!(said.contains('2'), "{said}");
+    let there = h.wait_for(|r| ((r.panes[0].video.as_ref()?.status().0 - marks[1]).abs() < 1.0).then_some(()));
+    assert!(there.is_some());
+}
+
+/// The same with the video in two panes, sought in the second.
+#[gpui::test]
+fn a_video_in_two_panes_sought_in_private_mode_keeps_its_place(cx: &mut TestAppContext) {
+    let Some((mut h, film)) = a_long_video(cx, "film.webm") else { return };
+    h.keys("2");
+    let i = h.read(|r| r.lib.find(&film)).unwrap();
+    h.update(|r, cx| r.play_in_pane(1, i, cx));
+    assert!(h.wait_frame(1));
+    (0..2).for_each(|ix| stand_at(&mut h, ix, 10.0));
+    h.update(|r, cx| r.tick(cx));
+    let before = kept_place(&mut h, &film);
+    h.keys("ctrl-shift-n");
+    stand_at(&mut h, 1, 40.0);
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| (0..3).for_each(|_| r.tick(cx)));
+    assert!(kept_place(&mut h, &film).is_some_and(|at| (at - before.unwrap()).abs() < 1.0));
 }

@@ -354,9 +354,9 @@ fn the_last_session_comes_back(cx: &mut TestAppContext) {
     assert_eq!(h.name(cur), "img_3.jpg");
     assert_eq!(h.read(|r| (r.panes[1].shuffle, r.panes[1].speed)), (true, 1.5));
     assert!(h.read(|r| r.panes[1].paused), "nothing starts playing by itself");
-    // Back in the library, then the player again: nothing is lost.
+    // In the library nothing is lost of it.
     h.keys("escape escape");
-    assert_eq!(h.read(|r| r.screen), Screen::Split);
+    assert_eq!(h.read(|r| (r.screen, r.panes[1].current())), (Screen::Browse, cur));
 }
 
 #[gpui::test]
@@ -397,4 +397,159 @@ fn the_library_selects_the_file_the_viewer_showed_last(cx: &mut TestAppContext) 
     h.keys("escape");
     h.settle();
     assert_eq!(h.read(|r| (r.screen, r.selected)), (Screen::Browse, now));
+}
+
+/// A pane went on from the library's list to a file in another folder than the
+/// one it began in, and the library lists something else now. Started again it
+/// is on that file, not on one of the folder it began in.
+#[gpui::test]
+fn a_file_reached_through_the_library_comes_back_without_its_list(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let first = h.read(|r| r.shown[0]);
+    let folder = |r: &Rosier, i: usize| r.lib.path(i).unwrap().parent().unwrap().to_path_buf();
+    h.keys("home enter");
+    assert!(h.wait_for(|r| r.panes[0].on_screen().then_some(())).is_some());
+    for _ in 0..h.read(|r| r.shown.len()) {
+        if h.read(|r| folder(r, r.panes[0].current().unwrap()) != folder(r, first)) {
+            break;
+        }
+        h.update(|r, cx| r.step_by_hand(0, 1, cx));
+    }
+    let on = |r: &Rosier| r.panes[0].current().and_then(|i| r.lib.path(i)).map(Path::to_path_buf);
+    let (file, began) = h.read(|r| (on(r).unwrap(), folder(r, first)));
+    assert_ne!(file.parent(), Some(began.as_path()));
+    assert!(h.read(|r| r.panes[0].listed));
+    h.update(|r, cx| {
+        r.go_browse(None, cx);
+        r.set_scope(Scope::Favorites, cx);
+        r.save_session();
+    });
+    let mut h = h.restart(cx);
+    h.wait_for(|r| r.panes[0].source.is_some().then_some(()));
+    assert_eq!(h.read(on), Some(file.clone()));
+    // It goes on through the folder of that file.
+    let source = crate::pane::PaneSource::Folder(file.parent().unwrap().to_path_buf());
+    assert_eq!(h.read(|r| r.panes[0].source.clone()), Some(source));
+}
+
+/// The same for a comic, which counts as a folder of its own.
+#[gpui::test]
+fn a_comic_reached_through_the_library_comes_back_without_its_list(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let books = h.read(|r| r.lib.sources[0].path.join("zz"));
+    std::fs::create_dir_all(&books).unwrap();
+    comic(&books.join("one.cbz"), (1..=3).map(|k| png(60, 90, k * 20)));
+    h.update(|r, cx| r.rescan(cx));
+    let path = books.join("one.cbz");
+    assert!(h.wait_for(|r| r.lib.find(&path).filter(|_| !r.indexing)).is_some());
+    h.keys("end left enter");
+    for _ in 0..20 {
+        if h.read(|r| r.panes[0].current().and_then(|i| r.lib.path(i)) == Some(path.as_path())) {
+            break;
+        }
+        assert!(h.wait_for(|r| r.panes[0].on_screen().then_some(())).is_some());
+        h.update(|r, cx| r.step_by_hand(0, 1, cx));
+    }
+    assert!(h.read(|r| r.panes[0].listed));
+    h.update(|r, cx| {
+        r.go_browse(None, cx);
+        r.set_scope(Scope::Favorites, cx);
+        r.save_session();
+    });
+    let mut h = h.restart(cx);
+    h.wait_for(|r| r.panes[0].source.is_some().then_some(()));
+    let on = h.read(|r| r.panes[0].current().and_then(|i| r.lib.path(i)).map(Path::to_path_buf));
+    assert_eq!(on, Some(path));
+}
+
+/// Rosier starts in the library, and a picture opened there comes up beside the
+/// other panes of the last run, which load too.
+#[gpui::test]
+fn the_other_panes_load_as_a_picture_is_opened_from_the_library(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let trip = h.read(|r| r.lib.sources[0].path.join("trip"));
+    let find = |h: &mut Harness, name: &str| {
+        let path = trip.join(name);
+        h.wait_for(|r| r.lib.find(&path).filter(|_| !r.indexing)).unwrap()
+    };
+    h.keys("2");
+    for (ix, name) in ["img_1.jpg", "img_2.jpg"].into_iter().enumerate() {
+        let i = find(&mut h, name);
+        h.update(|r, cx| r.play_in_pane(ix, i, cx));
+    }
+    h.update(|r, cx| {
+        r.go_browse(None, cx);
+        r.save_session();
+    });
+    let mut h = h.restart(cx);
+    let i = find(&mut h, "img_3.jpg");
+    assert_eq!(h.read(|r| r.screen), Screen::Browse);
+    h.update(|r, cx| r.open(i, cx));
+    assert_eq!(h.read(|r| (r.screen, r.panes.len())), (Screen::Split, 2));
+    let shown = |r: &Rosier| r.panes.iter().all(|p| p.on_screen()).then_some(());
+    assert!(h.wait_for(shown).is_some(), "a pane goes on loading");
+}
+
+/// A picture opened in an empty pane is read once.
+#[gpui::test]
+fn a_picture_opened_is_read_once(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h.read(|r| r.lib.sources[0].path.join("trip/img_1.jpg"));
+    let i = h.wait_for(|r| r.lib.find(&path).filter(|_| !r.indexing)).unwrap();
+    h.update(|r, cx| r.open(i, cx));
+    assert!(h.wait_frame(0));
+    h.settle();
+    assert_eq!(h.read(|r| r.test_loads), 1);
+}
+
+/// Two rosiers on one library keep each other's settings. The last to close
+/// wrote its own over all of them, the lock turned on in the other too.
+#[gpui::test]
+fn a_setting_changed_in_another_rosier_stays(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let file = h.read(|r| crate::session::file(&r.db_path));
+    h.update(|r, _| r.save_session());
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    std::fs::write(&file, format!("{text}lock-after 5\n")).unwrap();
+    h.update(|r, _| {
+        r.fade ^= true;
+        r.save_session();
+    });
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().any(|l| l == "lock-after 5"), "{text}");
+    let fade = if h.read(|r| r.fade) { "fade 1" } else { "fade 0" };
+    assert!(text.lines().any(|l| l == fade), "its own too: {text}");
+    // The next save has it as well.
+    h.update(|r, _| {
+        r.scheme_choice = Some(true);
+        r.save_session();
+    });
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().any(|l| l == "lock-after 5") && text.lines().any(|l| l == "scheme light"), "{text}");
+}
+
+/// Stars given to a picture another rosier took out do not go to the one that has
+/// its number now.
+#[gpui::test]
+fn stars_do_not_go_to_a_file_with_the_same_number(cx: &mut TestAppContext) {
+    let dir = TempDir::new("numbers");
+    let src = dir.0.join("Pictures");
+    picture(&src.join("a.png"), 20, 20, 1);
+    picture(&dir.0.join("Other/b.png"), 20, 20, 2);
+    let mut h = Harness::open_in(cx, dir, vec![src]);
+    let (db, id, source) = h.read(|r| (r.db_path.clone(), r.lib.entries[0].id, r.lib.sources[0].id));
+    h.update(|r, _| r.hold_rescans = true);
+    let mut conn = crate::db::open(&db).unwrap();
+    crate::db::remove_source(&conn, source).unwrap();
+    crate::db::give_numbers_again(&conn);
+    crate::db::add_source(&conn, &h._dir.0.join("Other")).unwrap();
+    let other = crate::db::sources(&conn).unwrap().remove(0);
+    crate::db::sync_source(&mut conn, &other).unwrap();
+    assert_eq!(crate::db::present_items(&conn).unwrap()[0].id, id);
+    h.update(|r, cx| r.set_rating(0, 5, cx));
+    h.settle();
+    let saved = h.update(|r, _| r.saved());
+    h.settle();
+    assert!(saved.try_recv().is_ok());
+    assert!(crate::db::ratings(&conn).unwrap().is_empty());
 }

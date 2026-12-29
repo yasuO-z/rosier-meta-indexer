@@ -71,9 +71,10 @@ impl Rosier {
     /// Takes note that the user opened a file in pane `ix` or went on to it.
     /// Its folder, or the book, is then the one opened last.
     ///
-    /// Not in private mode, nor for a file only looked at.
+    /// Not in private mode, nor for a file only looked at or one still showing
+    /// that was opened in private mode.
     pub(crate) fn note_opened(&mut self, ix: usize) {
-        let Some(p) = self.panes.get(ix).filter(|_| !self.private) else { return };
+        let Some(p) = self.panes.get(ix).filter(|p| !self.private && !p.opened_private) else { return };
         let Some(path) = p.current().and_then(|i| self.lib.opened_as(i)).map(Path::to_path_buf) else { return };
         if let Some(at) = self.lib.recent.open(&path, now_ms()) {
             self.save(Mark::Recent(path, Some(at)));
@@ -237,7 +238,7 @@ impl Rosier {
         let ix = self.recent.as_ref().map_or(self.focused, |row| row.ix);
         let Some(&i) = self.lib.stand_for(path, 1).first() else { return };
         self.close_recent(cx);
-        self.play(ix, i, true, cx);
+        self.play_files(ix, vec![i], false, cx);
         if let Some(next) = self.panes.iter().position(|p| p.source.is_none()) {
             self.set_focus(next);
         }

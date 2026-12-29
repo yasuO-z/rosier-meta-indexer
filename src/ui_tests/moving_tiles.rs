@@ -166,8 +166,8 @@ fn tiles_stop_and_let_go_when_they_are_not_seen(cx: &mut TestAppContext) {
     }
 }
 
-/// A tile still in sight keeps its picture while the grid scrolls, and nothing
-/// new starts until it rests.
+/// A tile still in sight goes on while the grid scrolls, and nothing new starts
+/// until it rests.
 #[gpui::test]
 fn no_tile_starts_while_the_grid_scrolls(cx: &mut TestAppContext) {
     let mut h = books_that_move(cx, "tiles-scroll", 2);
@@ -181,14 +181,15 @@ fn no_tile_starts_while_the_grid_scrolls(cx: &mut TestAppContext) {
     ticks_until(&mut h, "they flip", two_show_pages);
     let page = |r: &Rosier| r.moving_tiles.plays.iter().map(|p| p.frame.as_ref().map(|f| f.id)).collect::<Vec<_>>();
     h.update(|r, _| r.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(20.0) }));
-    let held = h.read(page);
+    let (first, flipping) = (h.read(page), h.read(moving));
+    let mut flipped = false;
     for k in 0..12u8 {
         h.update(|r, _| r.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(f32::from(k % 2) + 20.0) }));
         ticks(&mut h, 1);
-        assert_eq!(h.read(page), held, "step {k}: the page stays");
+        assert_eq!(h.read(moving), flipping, "step {k}: no other starts");
+        flipped |= h.read(page) != first;
     }
-    ticks(&mut h, 12);
-    assert_ne!(h.read(page), held, "they flip on");
+    assert!(flipped, "they stand still");
 }
 
 #[gpui::test]
@@ -303,6 +304,26 @@ fn small_videos_all_play_and_stop_under_a_dialog(cx: &mut TestAppContext) {
     assert_eq!(h.read(moving), before, "none has to wait");
     h.keys("ctrl-,");
     assert_eq!(h.read(moving), [0; 0]);
+}
+
+/// With "Less memory" fewer start at once, however much room the computer has, and
+/// some of those that play stop as it is chosen.
+#[gpui::test]
+fn less_memory_has_fewer_videos_play_at_once(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..9).map(|k| format!("c{k}.webm")).collect();
+    let clips: Vec<(&str, &str)> = names.iter().map(|n| ("clip.webm", n.as_str())).collect();
+    let Some(mut h) = videos_that_move(cx, "tiles-less", &clips, 100 * HD) else { return };
+    // Their size is known with their first frame.
+    let all = |r: &Rosier| r.moving_tiles.plays.iter().filter(|p| p.frame.is_some()).count() == 9;
+    ticks_until(&mut h, "all of them play", all);
+    // As if they were 1080p.
+    h.update(|r, cx| {
+        let videos = moving(r);
+        r.moving_tiles.take_for(&videos, 1920 * 1080);
+        r.settings.save_memory = true;
+        r.apply_memory(cx);
+    });
+    ticks_until(&mut h, "six are left", |r| moving(r).len() == 6);
 }
 
 /// Videos that turn out larger than there is room for stop, down to one, and
@@ -454,4 +475,113 @@ fn the_tiles_start_together(cx: &mut TestAppContext) {
         ticks(&mut h, 1);
     }
     panic!("they never start");
+}
+
+/// Videos play on while their tiles change size, and their frames take the new
+/// one. Each change opened all of them again.
+#[gpui::test]
+fn videos_play_on_as_their_tiles_change_size(cx: &mut TestAppContext) {
+    let Some(mut h) = videos_that_move(cx, "tiles-resized", &CLIPS, 3 * HD) else { return };
+    let shown = |r: &Rosier| r.moving_tiles.plays.iter().filter(|p| p.frame.is_some()).count();
+    ticks_until(&mut h, "all three play", |r| shown(r) == 3);
+    let plays = h.read(|r| r.moving_tiles.last_id());
+    for side in [170.0, 210.0, 340.0, 420.0] {
+        h.update(|r, cx| {
+            r.tile_size = side;
+            cx.notify();
+        });
+        ticks(&mut h, 4);
+    }
+    assert!(h.read(|r| r.moving_tiles.plays.iter().all(|p| p.frames() == r.tile_pixels(p.entry))));
+    assert_eq!(h.read(|r| (shown(r), r.moving_tiles.last_id())), (3, plays), "none was opened again");
+}
+
+/// Scrolled slowly, the library has its videos start before they come into view.
+/// Scrolled fast, it waits until it rests.
+#[gpui::test]
+fn videos_start_ahead_of_a_slow_scroll(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..60).map(|k| format!("c{k:02}.webm")).collect();
+    let clips: Vec<(&str, &str)> = names.iter().map(|n| ("clip.webm", n.as_str())).collect();
+    let Some(mut h) = videos_that_move(cx, "tiles-ahead", &clips, 60 * HD) else { return };
+    h.update(|r, cx| {
+        r.kind = KindFilter::Videos;
+        r.recompute_keeping_place();
+        cx.notify();
+    });
+    ticks_until(&mut h, "those on screen play", |r| !moving(r).is_empty() && r.thumbs.pending == 0);
+    let (row_h, view_h) = h.read(|r| (r.cell_w, r.rows_view_h()));
+    let to = |h: &mut Harness, top: f32| {
+        h.update(|r, cx| {
+            let (item_ix, offset) = crate::grid::row_offset(top, r.cell_w);
+            r.list.scroll_to(ListOffset { item_ix, offset_in_item: px(offset) });
+            cx.notify();
+        });
+        ticks(h, 1);
+    };
+    let below = |r: &Rosier| {
+        let last = r.tiles_on_screen(0.0).last().copied().unwrap();
+        moving(r).iter().any(|&i| r.rows.position(i) > r.rows.position(last))
+    };
+    assert!(!h.read(below));
+    let all_play = |r: &Rosier| r.tiles_on_screen(0.0).iter().all(|i| moving(r).contains(i));
+    let mut early = 0;
+    for k in 1..=8 {
+        to(&mut h, k as f32 * row_h * 0.3);
+        assert!(h.read(all_play), "step {k}");
+        early += u32::from(h.read(below));
+    }
+    assert!(early > 0, "none starts before it is seen");
+    // At rest none plays out of sight.
+    ticks(&mut h, 3);
+    assert!(!h.read(below));
+    let before = h.read(moving);
+    to(&mut h, row_h * 2.4 + view_h * 1.5);
+    assert!(h.read(moving).iter().all(|i| before.contains(i)), "none started in a jump");
+}
+
+/// Only the rows the grid reaches next count as ahead, also while one of them comes
+/// through the gap between two rows. A video on screen is not stopped for one ahead.
+#[gpui::test]
+fn a_video_ahead_waits_for_room_and_plays_through_the_gap(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..60).map(|k| format!("c{k:02}.webm")).collect();
+    let clips: Vec<(&str, &str)> = names.iter().map(|n| ("clip.webm", n.as_str())).collect();
+    let Some(mut h) = videos_that_move(cx, "tiles-gap", &clips, 60 * HD) else { return };
+    h.update(|r, cx| {
+        r.kind = KindFilter::Videos;
+        r.recompute_keeping_place();
+        cx.notify();
+    });
+    let row_h = h.read(|r| r.cell_w);
+    let to = |h: &mut Harness, top: f32| {
+        h.update(|r, cx| {
+            let (item_ix, offset) = crate::grid::row_offset(top, r.cell_w);
+            r.list.scroll_to(ListOffset { item_ix, offset_in_item: px(offset) });
+            cx.notify();
+        });
+        ticks(h, 1);
+    };
+    to(&mut h, row_h * 1.5);
+    ticks_until(&mut h, "those on screen play", |r| !moving(r).is_empty() && r.thumbs.pending == 0);
+    // Up to the first row, by a few points a tick.
+    let first = h.read(|r| r.rows.rows[0][0]);
+    to(&mut h, row_h + 40.0);
+    ticks(&mut h, 3);
+    assert!(!h.read(|r| moving(r).contains(&first)), "it is far away");
+    let mut started = false;
+    for top in [10.0, 6.0, 2.0, -2.0, -6.0, -10.0] {
+        to(&mut h, row_h + top);
+        let on = h.read(|r| moving(r).contains(&first));
+        assert!(on || !started, "stopped at {top}");
+        started |= on;
+    }
+    assert!(started);
+    // With room for no more, those on screen go on.
+    h.update(|r, _| r.moving_tiles.room = Room { pixels: 1, books: 0 });
+    to(&mut h, row_h * 2.0);
+    ticks(&mut h, 80);
+    let shown = |r: &Rosier| r.tiles_on_screen(0.0);
+    for k in 1..12 {
+        to(&mut h, row_h * 2.0 + k as f32 * 2.0);
+        assert!(h.read(|r| moving(r).iter().all(|i| shown(r).contains(i))), "step {k}");
+    }
 }

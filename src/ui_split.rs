@@ -55,6 +55,22 @@ fn comic_rows(comic: crate::comic_info::ComicInfo) -> Vec<gpui::Div> {
     .collect()
 }
 
+/// A note over a pane `w` wide, below the top bar.
+fn note_label(note: impl IntoElement, w: f32) -> gpui::Div {
+    div().absolute().left_0().top(px(72.0)).w(px(w)).flex().justify_center().child(
+        div()
+            .max_w(px((w - 32.0).max(80.0)))
+            .px_3()
+            .py_1()
+            .rounded(px(theme::RADIUS))
+            .bg(gpui::rgba(0x000000b0))
+            .text_sm()
+            .text_color(gpui::white())
+            .truncate()
+            .child(note),
+    )
+}
+
 impl Rosier {
     /// Makes pane `ix`'s picture `factor` times as large around `at` in the
     /// window, for Ctrl + wheel or a pinch. A video stays as it is.
@@ -77,40 +93,35 @@ impl Rosier {
     /// the filmstrip or the controls on top of it.
     fn pan_drag_follower(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        gpui::canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                let moved = view.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, app| {
-                    if phase != gpui::DispatchPhase::Bubble {
-                        return;
+        crate::ui::on_window(move |window| {
+            let moved = view.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, app| {
+                if phase != gpui::DispatchPhase::Bubble {
+                    return;
+                }
+                let size = window.viewport_size();
+                let size = (f32::from(size.width), f32::from(size.height));
+                let _ = moved.update(app, |this, cx| this.pan_drag_moved(ix, ev, size, cx));
+            });
+            let released = view.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, app| {
+                if phase != gpui::DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                let size = window.viewport_size();
+                let size = (f32::from(size.width), f32::from(size.height));
+                let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                let _ = released.update(app, |this, cx| {
+                    // The last moves may not have come before the
+                    // release (two of five on the Windows runner): the
+                    // drag goes on to where the button was let go.
+                    this.drag_to(ix, at, size, cx);
+                    if let Some(p) = this.panes.get_mut(ix) {
+                        p.drag = None;
                     }
-                    let size = window.viewport_size();
-                    let size = (f32::from(size.width), f32::from(size.height));
-                    let _ = moved.update(app, |this, cx| this.pan_drag_moved(ix, ev, size, cx));
                 });
-                let released = view.clone();
-                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, app| {
-                    if phase != gpui::DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                        return;
-                    }
-                    let size = window.viewport_size();
-                    let size = (f32::from(size.width), f32::from(size.height));
-                    let at = (f32::from(ev.position.x), f32::from(ev.position.y));
-                    let _ = released.update(app, |this, cx| {
-                        // The last moves may not have come before the
-                        // release (two of five on the Windows runner): the
-                        // drag goes on to where the button was let go.
-                        this.drag_to(ix, at, size, cx);
-                        if let Some(p) = this.panes.get_mut(ix) {
-                            p.drag = None;
-                        }
-                    });
-                });
-            },
-        )
-        .absolute()
-        .size_0()
+            });
+        })
     }
 
     /// Takes pane `ix`'s drag on to `(x, y)` in a window `window` in size. The
@@ -470,6 +481,41 @@ impl Rosier {
         if self.settings_differ() {
             cx.defer_in(window, |this, _, cx| this.share_settings(cx));
         }
+        let (cols, rows) = self.lay_panes_out(window, cx);
+        // A slideshow in vertical scroll glides a little every frame.
+        self.glide_with(window, cx);
+        self.controls_shown = (0..self.panes.len()).any(|i| self.controls_visible(i));
+        let mut grid_rows = Vec::new();
+        for r in 0..rows {
+            let mut row = Vec::new();
+            for c in 0..cols {
+                let ix = r * cols + c;
+                if ix < self.panes.len() {
+                    let (_, _, w, h) = self.panes[ix].rect;
+                    row.push(self.render_pane(ix, w, h, cx));
+                }
+            }
+            grid_rows.push(div().flex().flex_row().children(row));
+        }
+
+        let tix = self.focused.min(self.panes.len().saturating_sub(1));
+        let over = self.over_chosen(tix, window, cx);
+        let top = self.top_zone(tix, f32::from(window.viewport_size().width) < NARROW_W, cx);
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(gpui::black())
+            .children(grid_rows)
+            .children(over)
+            .child(top)
+            .into_any_element()
+    }
+
+    /// Gives each pane its place in the window, and has those of another size now
+    /// draw for it. Returns the columns and rows.
+    fn lay_panes_out(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (usize, usize) {
         let vp = window.viewport_size();
         let scale = window.scale_factor();
         let (cols, rows) = pane::layout(self.split(), self.split_side);
@@ -488,6 +534,10 @@ impl Rosier {
             p.rect = rect;
             p.px_size = phys;
             if resized {
+                // One that fits now is all in view again.
+                p.keep_in_view();
+            }
+            if resized {
                 cx.defer_in(window, move |this, _, cx| {
                     this.refresh_glass(ix, cx);
                     this.sharpen_for_size(ix, cx);
@@ -503,26 +553,15 @@ impl Rosier {
                 v.set_target(phys.0, phys.1);
             }
         }
-        // A slideshow in vertical scroll glides a little every frame.
-        self.glide_with(window, cx);
-        self.controls_shown = (0..self.panes.len()).any(|i| self.controls_visible(i));
-        let mut grid_rows = Vec::new();
-        for r in 0..rows {
-            let mut row = Vec::new();
-            for c in 0..cols {
-                let ix = r * cols + c;
-                if ix < self.panes.len() {
-                    row.push(self.render_pane(ix, pane_w, pane_h, cx));
-                }
-            }
-            grid_rows.push(div().flex().flex_row().children(row));
-        }
+        (cols, rows)
+    }
 
-        // The bars act on the chosen pane, and show only when it shows
-        // something (an empty pane has nothing for them to act on). They sit
-        // in that pane, along its bottom: over another pane they would cover
-        // what it shows, or its "Choose from library".
-        let tix = self.focused.min(self.panes.len().saturating_sub(1));
+    /// What floats over the chosen pane `tix`, in the order it is drawn.
+    ///
+    /// That is the player bar and the filmstrip along its bottom while it shows
+    /// something, and in an empty pane the row of the ones opened last. Over
+    /// another pane they would cover what it shows, or its "Choose from library".
+    fn over_chosen(&mut self, tix: usize, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (rx, ry, rw, rh) = self.panes[tix].rect;
         let has = self.panes[tix].current().is_some();
         let strip = if has { self.filmstrip(tix, rw, rx, cx) } else { None };
@@ -532,6 +571,9 @@ impl Rosier {
         if self.panes[tix].book.is_none() {
             self.forget_page_thumbs(cx);
         }
+        // The menu of one of its pages goes with it, as with the chosen pane.
+        let gone = strip.is_none();
+        self.pane_menu.take_if(|(ix, menu)| *menu == PaneMenu::Page && (gone || *ix != tix));
         if strip.is_none() {
             self.page_thumbs.rest();
             self.let_go_of_strip();
@@ -559,9 +601,17 @@ impl Rosier {
                 .children(self.bar_visible(tix).then(|| self.glass_controls(tix, rw, rh, cx)))
                 .children(strip_in_bar)
         });
-        // A narrow window: the top bar keeps the layout and full screen, and
-        // Browse shows its icon only, so nothing piles up.
-        let narrow = f32::from(vp.width) < NARROW_W;
+        let shared_bar = shared_bar.map(IntoElement::into_any_element);
+        [shared_bar, recent, strip_alone].into_iter().flatten().collect()
+    }
+
+    /// The bars along the top of the window, with the layout and the view in the
+    /// middle, the way back to the library at the left and the details at the
+    /// right. They show with the controls, or while the pointer is near.
+    ///
+    /// In a `narrow` window the top bar keeps the layout and full screen, and
+    /// Browse shows its icon only, so nothing piles up.
+    fn top_zone(&self, tix: usize, narrow: bool, cx: &mut Context<Self>) -> gpui::Div {
         let sync_btn = |cx: &mut Context<Self>| {
             button("split-sync")
                 .tooltip(crate::ui::tip(t("help.syncview")))
@@ -619,8 +669,6 @@ impl Rosier {
                 }))
         });
 
-        // Floating glass toolbar, shown with the pane controls or while the
-        // pointer is near the top.
         let toolbar = crate::ui::floating_bar(theme::R_PANEL)
             .floats_as(|| "top-bar".into())
             .flex()
@@ -645,7 +693,7 @@ impl Rosier {
                         cx.notify();
                     })),
             );
-        let top_zone = div()
+        div()
             .absolute()
             .top_0()
             .left_0()
@@ -673,88 +721,62 @@ impl Rosier {
                     })
                     .children(more_menu),
             )
-            // File details: apart, at the right; the panel opens below it.
-            // Private mode shows its eye there too, for videos as well.
-            .children({
-                let picture = self.panes[tix].video.is_none() && self.panes[tix].current().is_some();
-                (picture || self.private).then(|| {
-                    div()
-                        .absolute()
-                        .top(px(theme::GUTTER))
-                        .right(px(theme::GUTTER))
-                        .when(!self.controls_shown && !self.layout_open && !self.show_info, |d| {
-                            d.opacity(0.0).group_hover("topbar", |s| s.opacity(1.0))
-                        })
-                        .child(
-                            crate::ui::floating_bar(theme::R_PANEL)
-                                .floats_as(|| "private-bar".into())
-                                .flex()
-                                .items_center()
-                                .h(px(theme::TOOLBAR_H - 8.0))
-                                .px_2()
-                                // Private mode: nothing watched here is kept.
-                                .when(self.private, |d| {
-                                    d.child(
-                                        div()
-                                            .id("private-mark")
-                                            .px_1()
-                                            .tooltip(crate::ui::tip(t("status.private")))
-                                            .child(icon(Icon::EyeOff, 16.0, theme::accent())),
-                                    )
-                                })
-                                .when(picture, |d| {
-                                    d.child(
-                                        button("split-info")
-                                            .tooltip(crate::ui::tip(t("help.info")))
-                                            .child(icon(
-                                                Icon::Info,
-                                                16.0,
-                                                if self.show_info { theme::accent() } else { theme::text_dim() },
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx))),
-                                    )
-                                }),
-                        )
-                })
-            })
-            // Back to the library: apart from the settings, at the left.
-            .child(
-                div()
-                    .absolute()
-                    .top(px(theme::GUTTER))
-                    .left(px(theme::GUTTER))
-                    .when(!self.controls_shown && !self.layout_open, |d| {
-                        d.opacity(0.0).group_hover("topbar", |s| s.opacity(1.0))
-                    })
-                    .child(
-                        crate::ui::floating_bar(theme::R_PANEL)
-                            .floats_as(|| "details-bar".into())
-                            .flex()
-                            .items_center()
-                            .h(px(theme::TOOLBAR_H - 8.0))
-                            .px_2()
-                            .child(
-                                button("split-back")
-                                    .tooltip(crate::ui::tip(t("tool.view.grid")))
-                                    .child(icon(Icon::Grid, 16.0, theme::text_dim()))
-                                    .when(!narrow, |d| d.child(t("tool.view.grid")))
-                                    .on_click(cx.listener(|this, _, _, cx| this.go_browse(None, cx))),
-                            ),
-                    ),
-            );
+            .children(self.details_bar(tix, cx))
+            .child(self.library_bar(narrow, cx))
+    }
 
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(gpui::black())
-            .children(grid_rows)
-            .children(shared_bar)
-            .children(recent)
-            .children(strip_alone)
-            .child(top_zone)
-            .into_any_element()
+    /// A place at the top for a bar of its own, seen while the controls or the
+    /// layouts show, or `stays`, and under the pointer.
+    fn corner(&self, stays: bool) -> gpui::Div {
+        div().absolute().top(px(theme::GUTTER)).when(!self.controls_shown && !self.layout_open && !stays, |d| {
+            d.opacity(0.0).group_hover("topbar", |s| s.opacity(1.0))
+        })
+    }
+
+    /// The button of the file's details, apart at the right. The panel opens below
+    /// it. Private mode shows its eye there too, for videos as well.
+    fn details_bar(&self, tix: usize, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let picture = self.panes[tix].video.is_none() && self.panes[tix].current().is_some();
+        (picture || self.private).then(|| {
+            self.corner(self.show_info).right(px(theme::GUTTER)).child(
+                corner_bar("private-bar")
+                    // Private mode: nothing watched here is kept.
+                    .when(self.private, |d| {
+                        d.child(
+                            div().id("private-mark").px_1().tooltip(crate::ui::tip(t("status.private"))).child(icon(
+                                Icon::EyeOff,
+                                16.0,
+                                theme::accent(),
+                            )),
+                        )
+                    })
+                    .when(picture, |d| {
+                        d.child(
+                            button("split-info")
+                                .tooltip(crate::ui::tip(t("help.info")))
+                                .child(icon(
+                                    Icon::Info,
+                                    16.0,
+                                    if self.show_info { theme::accent() } else { theme::text_dim() },
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx))),
+                        )
+                    }),
+            )
+        })
+    }
+
+    /// The way back to the library, apart from the settings at the left.
+    fn library_bar(&self, narrow: bool, cx: &mut Context<Self>) -> gpui::Div {
+        self.corner(false).left(px(theme::GUTTER)).child(
+            corner_bar("details-bar").child(
+                button("split-back")
+                    .tooltip(crate::ui::tip(t("tool.view.grid")))
+                    .child(icon(Icon::Grid, 16.0, theme::text_dim()))
+                    .when(!narrow, |d| d.child(t("tool.view.grid")))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_browse(None, cx))),
+            ),
+        )
     }
 
     /// The layout button of the top bar. It shows the current layout's icon,
@@ -924,10 +946,68 @@ impl Rosier {
             crate::pointer::hide(cx);
         }
         let pane = &self.panes[ix];
-        let group: SharedString = format!("pane-{ix}").into();
         let focused = ix == self.focused && self.panes.len() > 1;
+        let mut root = self.pane_frame(ix, w, h, cx);
 
-        let mut root = div()
+        if pane.source.is_none() {
+            return root
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    primary_button(("pane-pick", ix), t("pane.empty.pick"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.go_browse(Some(ix), cx))),
+                )
+                .children(self.hidden_note(ix, w, cx))
+                .children(focused.then(focus_ring))
+                .into_any_element();
+        }
+
+        // Media, fitted and centered; a column of pages for vertical scroll.
+        let (layers, column) = self.pane_layers(ix, w, h);
+        // A video frame that waited for this one to be drawn goes up next.
+        if let Some(generation) = pane.frame_to_put_up() {
+            Self::show_waiting_frame_later(cx.entity().downgrade(), generation, cx);
+        }
+        if column || !layers.is_empty() {
+            root = root.children(layers.iter().map(|l| l.element(1.0, (0.0, 0.0))));
+            if !column && pane.has_motion {
+                root = root.children(self.live_chip(ix, cx));
+            }
+            root = root.children(self.ribbon(ix, w, &layers, column, cx));
+        } else {
+            // Can't open it: why, and which file (or, still loading, that).
+            root = root.child(
+                div().absolute().size_full().flex().items_center().justify_center().child(self.why_empty(ix, w)),
+            );
+        }
+
+        if let Some((image, b)) = self.loupe.as_ref().filter(|l| l.pane == ix).and_then(|l| l.shown.as_ref()) {
+            root = root.child(magnifier(image, *b));
+        }
+
+        // Where a step by hand landed, for a moment: below the top bar, so
+        // it shows whether or not the bars are out.
+        if let Some(note) = self.hidden_note(ix, w, cx) {
+            root = root.child(note);
+        } else if let Some(note) = self.note_over(ix) {
+            root = root.child(note_label(note, w));
+        }
+        if let Some(panel) = self.info_panel(ix, w, cx) {
+            root = root.child(panel);
+        }
+        if self.panes.len() == 1 && self.bar_visible(ix) {
+            root = root.child(self.glass_controls(ix, w, h, cx));
+        }
+        root.children(focused.then(focus_ring)).into_any_element()
+    }
+
+    /// The frame of pane `ix`, which hears the pointer over it.
+    fn pane_frame(&self, ix: usize, w: f32, h: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let pane = &self.panes[ix];
+        let group: SharedString = format!("pane-{ix}").into();
+
+        div()
             .id(("pane", ix))
             .group(group)
             // A file dropped on a pane plays there.
@@ -1018,140 +1098,87 @@ impl Rosier {
             // button let go anywhere ends it: over the filmstrip or the
             // controls, which keep the pointer from the pane, the picture
             // stopped and the drag stayed held.
-            .child(self.pan_drag_follower(ix, cx));
+            .child(self.pan_drag_follower(ix, cx))
+    }
 
-        if pane.source.is_none() {
-            return root
+    /// A book's bookmark, as in Kindle: a ribbon hanging from the
+    /// top edge of the pages, at the corner the book opens from (the
+    /// left reading right to left). It shows with the bars only, so
+    /// reading and a slideshow have the page to themselves: white
+    /// with an outline, a click sets it; pink once set. Both let a
+    /// little of the page through.
+    fn ribbon(&self, ix: usize, w: f32, layers: &[Layer], column: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane = &self.panes[ix];
+        if pane.book.is_none() || !(self.bar_visible(ix) || self.controls_visible(ix)) {
+            return None;
+        }
+        let marked = self.view_bookmarked(ix);
+        let rtl = pane.layout.is_some_and(|l| l.rtl);
+        // In vertical scroll, the column's top corner.
+        let (left, right, top) = match self.strip_visible(ix).filter(|_| column) {
+            Some((cw, _)) => (((w - cw) / 2.0).max(0.0), f32::midpoint(w, cw).min(w), 0.0),
+            None => (
+                layers.iter().map(|l| l.rect.0).fold(f32::MAX, f32::min).max(0.0),
+                layers.iter().map(|l| l.rect.0 + l.rect.2).fold(f32::MIN, f32::max).min(w),
+                layers.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min).max(0.0),
+            ),
+        };
+        let x = if rtl { left + RIBBON_INSET } else { right - RIBBON_INSET - RIBBON_W };
+        let tip = if marked { "bookmarks.remove" } else { "tip.bookmark" };
+        let shape = |ic: Icon, color: gpui::Rgba| {
+            icon(ic, RIBBON_H, color).w(px(RIBBON_W)).h(px(RIBBON_H)).absolute().top_0().left_0()
+        };
+        Some(
+            div()
+                .id(SharedString::from(format!("ribbon-{ix}")))
+                .floats_as(|| "ribbon".into())
+                .absolute()
+                .left(px(x))
+                .top(px(top))
+                .w(px(RIBBON_W))
+                .h(px(RIBBON_H))
+                .cursor_pointer()
+                // Not occluded: that takes the hover from the
+                // pane, whose bars (and this ribbon) then went
+                // away before the click. The press and the click
+                // stay here instead, so they turn no page.
+                .keeps_presses()
+                .tooltip(crate::ui::tip(t(tip)))
+                .opacity(RIBBON_OPACITY)
+                .when(marked, |d| d.child(shape(Icon::Ribbon, theme::accent())))
+                .when(!marked, |d| {
+                    d.child(shape(Icon::Ribbon, gpui::rgba(0xffffffff)))
+                        .child(shape(Icon::RibbonOutline, gpui::rgba(0x8a8a94ff)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_bookmark(ix, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Why pane `ix` shows nothing, and which file that is, or that it is loading.
+    fn why_empty(&self, ix: usize, w: f32) -> gpui::Div {
+        let pane = &self.panes[ix];
+        match &pane.error {
+            Some(error) => div()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
-                .child(
-                    primary_button(("pane-pick", ix), t("pane.empty.pick"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.go_browse(Some(ix), cx))),
-                )
-                .children(self.hidden_note(ix, w, cx))
-                .children(focused.then(focus_ring))
-                .into_any_element();
-        }
-
-        // Media, fitted and centered; a column of pages for vertical scroll.
-        let (layers, column) = self.pane_layers(ix, w, h);
-        // A video frame that waited for this one to be drawn goes up next.
-        if let Some(generation) = pane.frame_to_put_up() {
-            Self::show_waiting_frame_later(cx.entity().downgrade(), generation, cx);
-        }
-        if column || !layers.is_empty() {
-            root = root.children(layers.iter().map(|l| l.element(1.0, (0.0, 0.0))));
-            if !column && pane.has_motion {
-                root = root.children(self.live_chip(ix, cx));
-            }
-            // A book's bookmark, as in Kindle: a ribbon hanging from the
-            // top edge of the pages, at the corner the book opens from (the
-            // left reading right to left). It shows with the bars only, so
-            // reading and a slideshow have the page to themselves: white
-            // with an outline, a click sets it; pink once set. Both let a
-            // little of the page through.
-            if pane.book.is_some() {
-                let marked = self.view_bookmarked(ix);
-                if self.bar_visible(ix) || self.controls_visible(ix) {
-                    let rtl = pane.layout.is_some_and(|l| l.rtl);
-                    // In vertical scroll, the column's top corner.
-                    let (left, right, top) = match self.strip_visible(ix).filter(|_| column) {
-                        Some((cw, _)) => (((w - cw) / 2.0).max(0.0), f32::midpoint(w, cw).min(w), 0.0),
-                        None => (
-                            layers.iter().map(|l| l.rect.0).fold(f32::MAX, f32::min).max(0.0),
-                            layers.iter().map(|l| l.rect.0 + l.rect.2).fold(f32::MIN, f32::max).min(w),
-                            layers.iter().map(|l| l.rect.1).fold(f32::MAX, f32::min).max(0.0),
-                        ),
-                    };
-                    let x = if rtl { left + RIBBON_INSET } else { right - RIBBON_INSET - RIBBON_W };
-                    let tip = if marked { "bookmarks.remove" } else { "tip.bookmark" };
-                    let shape = |ic: Icon, color: gpui::Rgba| {
-                        icon(ic, RIBBON_H, color).w(px(RIBBON_W)).h(px(RIBBON_H)).absolute().top_0().left_0()
-                    };
-                    root = root.child(
-                        div()
-                            .id(SharedString::from(format!("ribbon-{ix}")))
-                            .floats_as(|| "ribbon".into())
-                            .absolute()
-                            .left(px(x))
-                            .top(px(top))
-                            .w(px(RIBBON_W))
-                            .h(px(RIBBON_H))
-                            .cursor_pointer()
-                            // Not occluded: that takes the hover from the
-                            // pane, whose bars (and this ribbon) then went
-                            // away before the click. The press and the click
-                            // stay here instead, so they turn no page.
-                            .keeps_presses()
-                            .tooltip(crate::ui::tip(t(tip)))
-                            .opacity(RIBBON_OPACITY)
-                            .when(marked, |d| d.child(shape(Icon::Ribbon, theme::accent())))
-                            .when(!marked, |d| {
-                                d.child(shape(Icon::Ribbon, gpui::rgba(0xffffffff)))
-                                    .child(shape(Icon::RibbonOutline, gpui::rgba(0x8a8a94ff)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_bookmark(ix, cx);
-                            })),
-                    );
-                }
-            }
-        } else {
-            // Can't open it: why, and which file (or, still loading, that).
-            let body = match &pane.error {
-                Some(error) => div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .max_w(px((w - 32.0).max(120.0)))
-                    .child(div().text_color(theme::danger()).child(t("pane.error")))
-                    .child(div().text_sm().text_color(theme::text_dim()).child(t(error.reason)))
-                    .children(
-                        error
-                            .name
-                            .clone()
-                            .filter(|_| !self.settings.hide_file_names)
-                            .map(|n| div().text_xs().text_color(theme::text_faint()).truncate().child(n)),
-                    ),
-                None => div().text_color(theme::text_faint()).child(t("pane.loading")),
-            };
-            root = root.child(div().absolute().size_full().flex().items_center().justify_center().child(body));
-        }
-
-        if let Some((image, b)) = self.loupe.as_ref().filter(|l| l.pane == ix).and_then(|l| l.shown.as_ref()) {
-            root = root.child(magnifier(image, *b));
-        }
-
-        // Where a step by hand landed, for a moment: below the top bar, so
-        // it shows whether or not the bars are out.
-        if let Some(note) = self.hidden_note(ix, w, cx) {
-            root = root.child(note);
-        } else if let Some(note) = self.note_over(ix) {
-            root = root.child(
-                div().absolute().left_0().top(px(72.0)).w(px(w)).flex().justify_center().child(
-                    div()
-                        .max_w(px((w - 32.0).max(80.0)))
-                        .px_3()
-                        .py_1()
-                        .rounded(px(theme::RADIUS))
-                        .bg(gpui::rgba(0x000000b0))
-                        .text_sm()
-                        .text_color(gpui::white())
-                        .truncate()
-                        .child(note),
+                .gap_1()
+                .max_w(px((w - 32.0).max(120.0)))
+                .child(div().text_color(theme::danger()).child(t("pane.error")))
+                .child(div().text_sm().text_color(theme::text_dim()).child(t(error.reason)))
+                .children(
+                    error
+                        .name
+                        .clone()
+                        .filter(|_| !self.settings.hide_file_names)
+                        .map(|n| div().text_xs().text_color(theme::text_faint()).truncate().child(n)),
                 ),
-            );
+            None => div().text_color(theme::text_faint()).child(t("pane.loading")),
         }
-        if let Some(panel) = self.info_panel(ix, w, cx) {
-            root = root.child(panel);
-        }
-        if self.panes.len() == 1 && self.bar_visible(ix) {
-            root = root.child(self.glass_controls(ix, w, h, cx));
-        }
-        root.children(focused.then(focus_ring)).into_any_element()
     }
 }
 
@@ -1381,13 +1408,13 @@ impl Rosier {
             .as_ref()
             .map(|(old, at)| (old, at.elapsed().as_secs_f32() / crate::app::FADE.as_secs_f32()))
             .filter(|(_, t)| *t < 1.0);
-        let sz = frame.size(0);
-        let fit = pane.base(i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+        let (iw, ih) = crate::render_images::size_of(frame);
+        let fit = pane.base(iw, ih);
         let (ox, oy, dw, dh) = pane::zoomed(fit, w, h, pane.zoom, pane.pan);
         let opacity = fade.map_or(1.0, |(_, t)| t * t * (3.0 - 2.0 * t));
         if let Some((old, _)) = fade {
-            let sz = old.size(0);
-            let at = pane.base(i32::from(sz.width) as f32, i32::from(sz.height) as f32);
+            let (iw, ih) = crate::render_images::size_of(old);
+            let at = pane.base(iw, ih);
             // Under a picture that covers it, the one before stays whole
             // while the new one comes in over it. Where the new one does not
             // reach (a wide picture before a tall one), the one before fades
@@ -1423,8 +1450,8 @@ impl Rosier {
         }
         // A motion photo's motion plays over the still, fitted the same way.
         if let Some(m) = pane.motion_frame.as_ref().filter(|_| pane.zoom <= 1.0) {
-            let sz = m.size(0);
-            layers.push(layer(Some(m), pane.base(i32::from(sz.width) as f32, i32::from(sz.height) as f32), 1.0));
+            let (iw, ih) = crate::render_images::size_of(m);
+            layers.push(layer(Some(m), pane.base(iw, ih), 1.0));
         }
         (layers, false)
     }
@@ -1470,6 +1497,16 @@ fn focus_ring() -> gpui::Div {
 fn from_pane_center(position: gpui::Point<gpui::Pixels>, rect: (f32, f32, f32, f32), titlebar_h: f32) -> (f32, f32) {
     let (x, y, w, h) = rect;
     (f32::from(position.x) - (x + w / 2.0), f32::from(position.y) - titlebar_h - (y + h / 2.0))
+}
+
+/// The bar of a `corner`, known to the tests as `name`.
+fn corner_bar(name: &'static str) -> gpui::Div {
+    crate::ui::floating_bar(theme::R_PANEL)
+        .floats_as(|| name.into())
+        .flex()
+        .items_center()
+        .h(px(theme::TOOLBAR_H - 8.0))
+        .px_2()
 }
 
 #[cfg(test)]

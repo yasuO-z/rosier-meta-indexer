@@ -587,10 +587,20 @@ fn from_exif(path: &Path, is_webp: bool) -> Option<Generation> {
     let exif = crate::exif_block::read_lenient(path)?;
     let software = exif_ascii(&exif, exif::Tag::Software);
     let is_fooocus = software.as_deref().is_some_and(|s| s.starts_with("Fooocus"));
-    let comment = exif.get_field(exif::Tag::UserComment, exif::In::PRIMARY).and_then(|f| match &f.value {
-        exif::Value::Undefined(bytes, _) => decode_comment(bytes),
-        _ => None,
-    });
+    let comment = exif
+        .get_field(exif::Tag::UserComment, exif::In::PRIMARY)
+        .and_then(|f| match &f.value {
+            exif::Value::Undefined(bytes, _) => decode_comment(bytes),
+            _ => None,
+        })
+        .or_else(|| {
+            // Fooocus puts it in the first directory and not in the Exif one,
+            // as plain text.
+            let field = exif.get_field(exif::Tag(exif::Context::Tiff, 0x9286), exif::In::PRIMARY)?;
+            let exif::Value::Ascii(parts) = &field.value else { return None };
+            let text = String::from_utf8_lossy(parts.first()?).trim_end_matches('\0').trim().to_string();
+            (!text.is_empty()).then_some(text)
+        });
 
     if is_webp {
         let model_tag = exif_ascii(&exif, exif::Tag::Model);
@@ -642,6 +652,9 @@ fn from_exif(path: &Path, is_webp: bool) -> Option<Generation> {
     if trimmed.starts_with("{\"prompt\":") || trimmed.starts_with("{\"nodes\":") {
         return comfy::parse(trimmed);
     }
+    if trimmed.starts_with('{') && trimmed.contains("\"full_prompt\"") && trimmed.contains("\"base_model\"") {
+        return formats::fooocus(trimmed);
+    }
     from_comment(&comment)
 }
 
@@ -667,6 +680,7 @@ fn decode_comment(bytes: &[u8]) -> Option<String> {
     let text = text.trim_end_matches('\0').trim().to_string();
     (!text.is_empty()).then_some(text)
 }
+
 
 /// A JSON value as text, a string without its quotes.
 pub(super) fn plain(v: &serde_json::Value) -> String {
@@ -933,6 +947,7 @@ mod tests {
         assert_eq!(read(&path).unwrap().prompt, "a fox");
     }
 
+
     fn crc32(bytes: &[u8]) -> u32 {
         let mut c = !0u32;
         for &b in bytes {
@@ -1155,6 +1170,8 @@ mod tests {
             ("AUTOMATIC1111/automatic1111_cropped.png", "AUTOMATIC1111", "photo of a duck"),
             ("AUTOMATIC1111/automatic1111_cropped.jpg", "AUTOMATIC1111", "photo of a duck"),
             ("NovelAI/novelai1_cropped.png", "NovelAI", "masterpiece"),
+            ("Fooocus/fooocus1_cropped.png", "Fooocus", ""),
+            ("InvokeAI/invokeai_imeta1.png", "InvokeAI", "digital artwork"),
             ("ComfyUI/img2img_cropped.png", "ComfyUI", ""),
             ("ComfyUI/night_evening_day_morning_cropped.png", "ComfyUI", ""),
             ("ComfyUI/noisy_latents_3_subjects_cropped.png", "ComfyUI", ""),

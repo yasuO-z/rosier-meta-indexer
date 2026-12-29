@@ -58,6 +58,7 @@ impl Kept {
                 s.civitai_sync = usual.civitai_sync;
                 (s.hide_file_names, s.hide_folder_names) = (usual.hide_file_names, usual.hide_folder_names);
                 (s.background, s.own_background) = (usual.background, usual.own_background);
+                s.lock_after = usual.lock_after;
                 new.nsfw_tags = crate::nsfw::DEFAULT_TAGS.to_string();
             }
             Page::Search | Page::About => return None,

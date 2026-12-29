@@ -24,7 +24,14 @@ impl SetAside {
     fn of(mut p: Pane, lib: &Library) -> Option<Self> {
         p.source.as_ref()?;
         let path = p.current().and_then(|i| lib.path(i)).map(|path| path.to_path_buf());
+        // Written over since, the old one played on, and its place and loop are
+        // not those of the file that opens when the pane is back.
+        let other = p.video.is_some() && p.current().is_some_and(|i| !super::marks::plays_listed(lib, &p, i));
         p.put_away(path);
+        if other {
+            p.forget_place();
+            (p.ab, p.ab_off) = (None, None);
+        }
         Some(Self { pane: p, moved_on: false })
     }
 
@@ -37,22 +44,16 @@ impl SetAside {
     }
 
     /// Points the pane at the same files after the library changed from `old`.
-    pub(super) fn follow(&mut self, lib: &Library, old: &[Entry]) {
+    pub(super) fn follow(&mut self, lib: &Library, old: &[Entry], raw_with_jpeg: bool) {
         let p = &mut self.pane;
-        let moved = |v: &[usize]| -> Vec<usize> { v.iter().filter_map(|&i| lib.moved(old, i)).collect() };
         let was = p.current();
         let on = was.and_then(|i| lib.moved(old, i));
-        // Gone: the next file still there takes its place.
-        let next = p.items.iter().skip(p.pos).find_map(|&i| lib.moved(old, i));
-        p.items = moved(&p.items);
-        p.unshuffled = p.unshuffled.as_deref().map(moved);
-        let last = p.items.len().saturating_sub(1);
-        p.pos = next.and_then(|on| p.items.iter().position(|&i| i == on)).unwrap_or(last);
+        let to: std::collections::HashMap<usize, usize> =
+            p.items.iter().filter_map(|&i| Some((i, super::follow::went_to(p, lib, old, i, raw_with_jpeg)?))).collect();
+        p.follow_items(|i| to.get(&i).copied());
         self.moved_on |= was.is_some() && on.is_none();
         // Written over, it is another video or book.
         let on = on.filter(|&k| was.is_some_and(|i| lib.entries[k].same_version(&old[i])));
-        p.forget_shuffle_history();
-        p.upcoming_reset();
         match (&mut p.back_at, on.and_then(|i| lib.path(i))) {
             // Renamed in case only, it is the same file still.
             (Some(back), Some(path)) => back.path = path.to_path_buf(),
@@ -74,20 +75,14 @@ impl SetAside {
         let on = p.current();
         let favorites = p.source == Some(PaneSource::Favorites);
         if p.listed && favorites {
-            p.items.retain(|&i| lib.is_favorite(i));
-            if let Some(order) = &mut p.unshuffled {
-                order.retain(|&i| lib.is_favorite(i));
-            }
+            p.retain_items(|i| lib.is_favorite(i));
         } else if !p.listed
             && let Some(source) = &p.source
         {
             let now = lib.items_for(source);
             // A folder's list leaves out a hidden file opened from outside.
             if favorites || on.is_none_or(|on| now.contains(&on)) {
-                let order = std::mem::replace(&mut p.items, now);
-                if p.unshuffled.take().is_some() {
-                    p.keep_order(&order);
-                }
+                p.list_again(now);
             }
         }
         if p.items.is_empty() {
@@ -95,7 +90,7 @@ impl SetAside {
             empty.restore_preferences(p.preferences());
             return empty;
         }
-        p.pos = on.and_then(|on| p.items.iter().position(|&i| i == on)).unwrap_or(p.pos.min(p.items.len() - 1));
+        p.go_to(on.and_then(|on| p.items.iter().position(|&i| i == on)).unwrap_or(p.pos.min(p.items.len() - 1)));
         if p.current() != on {
             // Taken out of the favorites: the next one has its own place.
             p.forget_place();
@@ -106,21 +101,33 @@ impl SetAside {
         p
     }
 
+    /// File `i` was taken off Continue watching. The place the pane comes back to does
+    /// not bring it back.
+    pub(super) fn dropped(&mut self, i: usize) {
+        let p = &mut self.pane;
+        if p.current() == Some(i) {
+            p.quiet_at = p.back_at.as_ref().map(|b| b.at);
+        }
+    }
+
+    /// See `Queue::take_in`.
+    pub(super) fn take_in(&mut self, list: &[usize]) {
+        self.pane.take_in(list);
+    }
+
     /// Adds file `i`, made a favorite, at the end of the list, as in a pane on
     /// screen.
     pub(super) fn made_favorite(&mut self, i: usize) {
         let p = &mut self.pane;
-        if p.listed && p.source == Some(PaneSource::Favorites) && !p.items.contains(&i) {
-            p.items.push(i);
-            if let Some(order) = &mut p.unshuffled {
-                order.push(i);
-            }
+        if p.listed && p.source == Some(PaneSource::Favorites) {
+            p.add_item(i);
         }
     }
 }
 
 impl Rosier {
     pub(crate) fn set_split(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.split_chosen = true;
         // The pane it is over may go, or another take its number.
         self.close_loupe(cx);
         // Back to one pane: the one being looked at stays (moved to the
@@ -130,18 +137,15 @@ impl Rosier {
         if n == 1 && f > 0 && self.panes.get(f).is_some_and(|p| p.source.is_some()) {
             self.panes.swap(0, f);
             self.forget_over_panes();
-            self.open_when_found = match self.open_when_found.take() {
-                Some((what, ix)) if ix == f => Some((what, 0)),
-                Some((_, 0)) | None => None,
-                other => other,
-            };
+            self.opening.retain(|o| o.pane != 0);
+            self.opening.iter_mut().filter(|o| o.pane == f).for_each(|o| o.pane = 0);
             self.set_focus(0);
         }
         self.close_over_panes(|ix| ix >= n);
         self.picking_for.take_if(|ix| *ix >= n);
         self.hover_pane.take_if(|ix| *ix >= n);
         self.interval_held.take_if(|(ix, _, _)| *ix >= n);
-        self.open_when_found.take_if(|(_, ix)| *ix >= n);
+        self.opening.retain(|o| o.pane < n);
         if n < self.panes.len() && (self.screen == Screen::Split || self.pip.is_some()) {
             // Where their videos and books are, for Continue watching. From
             // the library they were saved on the way out (see
@@ -151,7 +155,15 @@ impl Rosier {
         for mut p in self.panes.split_off(n.min(self.panes.len())) {
             drop_images(p.take_images(), cx);
             let place = p.place;
-            match SetAside::of(p, &self.lib) {
+            // Sought in private mode, it stands where nobody is to know, also after
+            // the mode.
+            let private = self.private && p.video.is_some();
+            match SetAside::of(p, &self.lib).map(|mut aside| {
+                if private {
+                    aside.pane.quiet_at = aside.pane.back_at.as_ref().map(|b| b.at);
+                }
+                aside
+            }) {
                 Some(aside) => self.set_aside.insert(place, aside),
                 None => self.set_aside.remove(&place),
             };
@@ -175,7 +187,10 @@ impl Rosier {
     /// first). The free places take the pane set aside there, or an empty one.
     fn more_panes(&mut self, n: usize) {
         let focused = self.panes.get(self.focused).map(|p| p.generation);
-        let waiting = self.open_when_found.take().and_then(|(f, ix)| Some((f, self.panes.get(ix)?.generation)));
+        let waiting: Vec<_> = std::mem::take(&mut self.opening)
+            .into_iter()
+            .filter_map(|o| Some((self.panes.get(o.pane)?.generation, o)))
+            .collect();
         let mut slots: Vec<Option<Pane>> = (0..n).map(|_| None).collect();
         let (home, away): (Vec<_>, Vec<_>) = std::mem::take(&mut self.panes).into_iter().partition(|p| p.place < n);
         for p in home {
@@ -201,7 +216,10 @@ impl Rosier {
             });
             self.panes.push(p);
         }
-        self.open_when_found = waiting.and_then(|(f, generation)| Some((f, self.pane_of(generation)?)));
+        self.opening = waiting
+            .into_iter()
+            .filter_map(|(generation, o)| Some(super::Opening { pane: self.pane_of(generation)?, ..o }))
+            .collect();
         if let Some(ix) = focused.and_then(|generation| self.pane_of(generation))
             && ix != self.focused
         {

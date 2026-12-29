@@ -1,6 +1,8 @@
 //! The library's tiles, with moving over them, searching, sorting and marking.
 
 use super::*;
+use crate::media::Kind;
+use crate::ui::drawn_bounds;
 
 #[gpui::test]
 fn tiled_planar_tiff_opened_directly_finishes(cx: &mut TestAppContext) {
@@ -516,8 +518,66 @@ fn opening_from_the_library_goes_through_its_tiles(cx: &mut TestAppContext) {
     assert_eq!(h.read(|r| r.panes[0].zoom), 1.0);
     h.keys("escape");
     assert_eq!(h.read(|r| r.screen), Screen::Browse);
+    h.keys("escape escape");
+    assert_eq!(h.read(|r| r.screen), Screen::Browse, "Esc has nothing to close there");
+}
+
+/// Enter in the library right after leaving the player goes on as it was, with
+/// every pane, its list and its zoom. With another list in the library the file
+/// opens in that.
+#[gpui::test]
+fn enter_goes_back_to_the_panes_as_they_were(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let all = h.read(|r| r.shown.clone());
+    h.update(|r, cx| r.set_split(2, cx));
+    h.update(|r, cx| {
+        r.play_in_pane(1, all[2], cx);
+        r.play_in_pane(0, all[1], cx);
+    });
+    assert!(h.wait_frame(0));
+    h.update(|r, _| {
+        r.panes[0].zoom = 2.0;
+        r.panes[0].toggle_slideshow();
+    });
+    let was = |r: &Rosier| {
+        let of = |p: &crate::pane::Pane| (p.current(), p.items.clone(), p.zoom, p.slideshow, p.generation);
+        (r.focused, r.panes.iter().map(of).collect::<Vec<_>>())
+    };
+    let before = h.read(was);
+    h.keys("escape enter");
+    assert_eq!(h.read(|r| r.screen), Screen::Split);
+    assert_eq!(h.read(was), before);
+    // Also with an empty pane beside them, and not once the pane went on by itself.
+    h.update(|r, cx| r.set_split(4, cx));
+    h.update(|r, _| r.set_focus(0));
+    let before = h.read(was);
+    h.keys("escape enter");
+    assert_eq!(h.read(was), before);
+    h.update(|r, cx| r.set_split(2, cx));
+    h.update(|r, _| r.set_focus(0));
     h.keys("escape");
-    assert_eq!(h.read(|r| r.screen), Screen::Split, "Esc goes back to what is playing");
+    let left = h.read(|r| r.selected);
+    h.update(|r, _| r.panes[0].jump(0));
+    h.keys("enter");
+    h.settle();
+    assert_eq!(h.read(|r| r.panes[0].current()), left);
+    h.update(|r, _| r.panes[0].zoom = 2.0);
+    h.keys("escape");
+    h.update(|r, _| {
+        r.kind = KindFilter::Photos;
+        r.recompute_keeping_place();
+    });
+    h.keys("enter");
+    h.settle();
+    assert_eq!(h.read(|r| (r.screen, r.panes[0].zoom)), (Screen::Split, 1.0));
+    // One that asked for a file takes it back with Esc. An empty one that did
+    // not leaves the library there.
+    h.update(|r, cx| r.go_browse(Some(1), cx));
+    h.keys("escape");
+    assert_eq!(h.read(|r| r.screen), Screen::Split);
+    h.update(|r, cx| r.set_split(4, cx));
+    h.keys("escape escape");
+    assert_eq!(h.read(|r| r.screen), Screen::Browse);
 }
 
 /// Scrolled away from the selection with the wheel, the keys go on from the
@@ -1006,4 +1066,97 @@ fn dates_are_read_again_once_the_drive_is_back(cx: &mut TestAppContext) {
     let mut h = Harness::open_in(cx, dir, Vec::new());
     let date = |r: &Rosier| r.lib.taken.get(&r.lib.entries.first()?.id).copied();
     assert!(h.wait_for(date).unwrap() > 0);
+}
+
+/// So have a book its number of pages and a video its length, when the drive
+/// was out as they were read.
+#[gpui::test]
+fn pages_and_lengths_are_read_again_once_the_drive_is_back(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h.read(|r| r.lib.sources[0].path.join("trip"));
+    let mut files = vec![dir.join("0.cbz")];
+    comic(&files[0], (0..3).map(|_| png(60, 90, 80)));
+    if crate::mpv::can_load() {
+        files.push(dir.join("0.mp4"));
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/motion.mp4"), &files[1]).unwrap();
+    }
+    h.update(|r, cx| r.rescan(cx));
+    let known =
+        |r: &Rosier| files.iter().all(|f| r.lib.find(f).is_some_and(|i| r.lib.duration(i).is_some())).then_some(());
+    assert!(h.wait_for(known).is_some());
+    let away = h._dir.0.join("away");
+    // Windows moves no folder while a file in it is read, as for its tile.
+    assert!(h.wait_for(|_| std::fs::rename(&dir, &away).ok()).is_some());
+    // Read while it is out, before rosier knows.
+    h.update(|r, cx| {
+        r.hold_rescans = true;
+        for f in &files {
+            let id = r.lib.entries[r.lib.find(f).unwrap()].id;
+            r.lib.watch.remove(&id);
+        }
+        r.probe_durations(cx);
+        r.count_pages(cx);
+    });
+    let idle = |r: &Rosier| (!r.reading.lengths && !r.reading.pages).then_some(());
+    assert!(h.wait_for(idle).is_some());
+    assert!(h.read(|r| known(r).is_none()));
+    assert!(h.wait_for(|_| std::fs::rename(&away, &dir).ok()).is_some());
+    h.update(|r, cx| {
+        r.hold_rescans = false;
+        r.rescan(cx);
+    });
+    assert!(h.wait_for(known).is_some());
+}
+
+/// A picture is read from the moment the mouse button goes down on it, and is
+/// there when the button is let go. Dragged off, it is let go of.
+#[gpui::test]
+fn a_picture_is_read_as_the_button_goes_down(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    h.settle();
+    let i = h.read(|r| r.shown.iter().copied().find(|&i| r.lib.entries[i].path.ends_with("img_0.jpg"))).unwrap();
+    let at = drawn_bounds(&format!("tile-{i}")).expect("the tile is drawn").center();
+    let left = gpui::MouseButton::Left;
+    h.cx.simulate_mouse_down(at, left, Modifiers::none());
+    h.settle();
+    assert!(h.read(|r| r.early.is_some() && r.screen == Screen::Browse));
+    h.cx.simulate_mouse_up(at, left, Modifiers::none());
+    assert!(h.wait_frame(0));
+    assert!(h.read(|r| r.early.is_none() && r.panes[0].shown == Some(i) && r.panes[0].current() == Some(i)));
+
+    h.update(|r, cx| r.go_browse(None, cx));
+    h.settle();
+    let other = h.read(|r| r.shown.iter().copied().find(|&k| k != i && r.lib.entries[k].kind == Kind::Image)).unwrap();
+    let at = drawn_bounds(&format!("tile-{other}")).expect("the tile is drawn").center();
+    h.cx.simulate_mouse_down(at, left, Modifiers::none());
+    h.settle();
+    assert!(h.read(|r| r.early.is_some()));
+    h.cx.simulate_mouse_up(gpui::point(gpui::px(2.0), gpui::px(2.0)), left, Modifiers::none());
+    h.settle();
+    std::thread::sleep(Duration::from_millis(1100));
+    h.update(|r, cx| r.tick(cx));
+    assert!(h.read(|r| r.early.is_none() && r.screen == Screen::Browse));
+}
+
+/// A picture written over while it is read is read again.
+#[gpui::test]
+fn a_picture_written_over_while_it_is_read_shows_as_it_is_now(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h.read(|r| r.lib.sources[0].path.join("trip/img_0.jpg"));
+    let i = h.wait_for(|r| r.lib.find(&path)).unwrap();
+    let (open, gate) = async_channel::bounded(1);
+    h.update(|r, _| drop(r.test_gates.insert("picture", gate)));
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    h.settle();
+    picture(&path, 77, 33, 200);
+    let size = std::fs::metadata(&path).unwrap().len();
+    h.update(|r, cx| r.rescan(cx));
+    assert!(h.wait_for(|r| (r.lib.entries[r.lib.find(&path)?].size == size).then_some(())).is_some());
+    open.try_send(()).unwrap();
+    assert_eq!(
+        h.wait_for(|r| (r.panes[0].full == (77, 33)).then_some(())),
+        Some(()),
+        "{:?}",
+        h.read(|r| r.panes[0].full)
+    );
 }

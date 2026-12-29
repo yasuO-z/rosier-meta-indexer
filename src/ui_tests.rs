@@ -42,6 +42,7 @@ mod saved_query;
 mod session;
 mod settings;
 mod sidebar;
+mod sittings;
 mod stacks;
 mod tags;
 mod video;
@@ -118,6 +119,11 @@ impl Harness {
     /// Quits, and returns the folder with the database.
     fn close(self) -> TempDir {
         let Harness { cx: mut old, _dir: dir, view } = self;
+        // Quitting ends the process, and picture in picture with it. Left open, its
+        // window kept this rosier, which went on saving beside the next.
+        if let Some(pip) = view.update(&mut old, |r, _| r.pip.take()) {
+            let _ = pip.update(&mut old, |_, window, _| window.remove_window());
+        }
         drop(view);
         old.update(|window, _| window.remove_window());
         // What the closing window gave to be saved is written first, as
@@ -437,6 +443,7 @@ fn ready_color(entry: usize, value: u8) -> crate::pane::Ready {
         full: (8, 8),
         partial: false,
         complete: true,
+        first_missing: false,
     }
 }
 
@@ -451,7 +458,7 @@ fn prepare_detail(p: &mut crate::pane::Pane, entry: usize) {
 }
 
 fn prepare_strip(p: &mut crate::pane::Pane, entry: usize) {
-    p.items = vec![entry];
+    p.queue_for_test().items = vec![entry];
     p.layout = Some(crate::book::Layout { spread: false, vertical: true, ..Default::default() });
     p.rect = (0.0, 0.0, 600.0, 900.0);
     p.px_size = (600, 900);

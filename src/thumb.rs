@@ -481,6 +481,15 @@ impl DecodeFor {
         HEAVY.enter_as(turn, cost)
     }
 
+    /// Decodes a JPEG. One for the viewer has every thread. Thumbnails are made
+    /// several at a time, with one each.
+    fn jpeg(&self, data: &[u8], min_long: u32) -> Result<Bgra> {
+        match self {
+            Self::Viewer { .. } => turbo::decode_scaled_at_once(data, min_long),
+            Self::Square(_) => turbo::decode_scaled(data, min_long),
+        }
+    }
+
     /// The long side a picture of unknown shape is decoded at, at least.
     fn least_long(&self) -> u32 {
         match *self {
@@ -532,7 +541,7 @@ fn decode_still(e: &Entry, purpose: DecodeFor) -> Result<Decoded> {
             crate::decoder::guard(&e.path, || Ok(crate::formats::raw_preview_in(&e.path)))
     {
         return crate::decoder::guard(&e.path, || {
-            let (b, full) = decode_preview(&jpeg, orientation, purpose.least_long())?;
+            let (b, full) = decode_preview(&jpeg, orientation, &purpose)?;
             purpose.still(b, full)
         });
     }
@@ -578,7 +587,7 @@ fn decode_still_data(e: &Entry, purpose: DecodeFor, data: &[u8]) -> Result<Decod
                 (u64::from(side) * u64::from(long)).div_ceil(u64::from(short)) as u32
             }
         };
-        if let Ok(b) = turbo::decode_scaled(data, min_long) {
+        if let Ok(b) = purpose.jpeg(data, min_long) {
             let b = crate::icc::correct(data, b);
             let orientation = orient::jpeg_orientation(data);
             // Orientations 5 to 8 turn the picture a quarter.
@@ -701,7 +710,7 @@ fn decode_other(e: &Entry, data: &[u8], purpose: &DecodeFor) -> Option<Result<(B
             formats::decode_psd(data).map(sized)
         }
         e if formats::RAW.contains(&e) => match formats::raw_preview(data) {
-            Some((jpeg, orientation)) => decode_preview(jpeg, orientation, min_long),
+            Some((jpeg, orientation)) => decode_preview(jpeg, orientation, purpose),
             None => Err(anyhow::anyhow!("no preview in the raw file")),
         },
         _ => return None,
@@ -710,7 +719,7 @@ fn decode_other(e: &Entry, data: &[u8], purpose: &DecodeFor) -> Option<Result<(B
 
 /// The JPEG preview of a raw file, upright, and its full size. The raw file
 /// says it is turned as `raw_orientation`.
-fn decode_preview(jpeg: &[u8], raw_orientation: u8, min_long: u32) -> Result<(Bgra, (u32, u32))> {
+fn decode_preview(jpeg: &[u8], raw_orientation: u8, purpose: &DecodeFor) -> Result<(Bgra, (u32, u32))> {
     // The preview's own EXIF tag wins; many previews have none and the raw
     // file's tag says how to turn them.
     let o = match orient::jpeg_orientation(jpeg) {
@@ -718,7 +727,7 @@ fn decode_preview(jpeg: &[u8], raw_orientation: u8, min_long: u32) -> Result<(Bg
         o => o,
     };
     let full = orient::upright_size(turbo::dimensions(jpeg)?, o);
-    turbo::decode_scaled(jpeg, min_long).map(|b| (orient::apply(b, o), full))
+    purpose.jpeg(jpeg, purpose.least_long()).map(|b| (orient::apply(b, o), full))
 }
 
 fn generate(e: &Entry, side: u32) -> Result<Bgra> {
@@ -736,7 +745,7 @@ fn generate(e: &Entry, side: u32) -> Result<Bgra> {
         // the short edge above `side` for anything up to 2:1.
         Kind::Video => {
             let _slot = MPV.enter(1);
-            crate::mpv::grab_frame(&e.path, "10%", side * 2)
+            crate::mpv::grab_frame(&e.path, crate::video::STILL_AT, side * 2)
                 .or_else(|_| crate::mpv::grab_frame(&e.path, "0", side * 2))?
         }
         // A book's tile is its cover.
@@ -1024,6 +1033,10 @@ fn written_over(e: &Entry) -> bool {
 #[cfg(test)]
 std::thread_local! { static MADE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
 
+/// The files with a thumbnail on the disk, for the tests to see that some have none.
+#[cfg(test)]
+pub static KEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 fn make_inner(e: &Entry, side: u32, keep: bool) -> Result<Bgra> {
     // Turned while it was made (Ctrl+R), which of the two turns it has is
     // not known: it is not kept, and is made again under the new one.
@@ -1038,6 +1051,8 @@ fn make_inner(e: &Entry, side: u32, keep: bool) -> Result<Bgra> {
     MADE.with_borrow_mut(|f| f.take().map(|f| f()));
     if keep && crate::turn::of(&e.path) == q && !written_over(e) {
         let jpeg = turbo::encode(&b, 82)?;
+        #[cfg(test)]
+        KEPT.lock().unwrap().push(e.path.clone());
         // A failed cache write only costs speed next time.
         let _ = write_cache(&path, &jpeg);
     }

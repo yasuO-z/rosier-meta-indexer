@@ -15,7 +15,7 @@ fn generated(cx: &mut TestAppContext, name: &str) -> Harness {
     h
 }
 
-fn prompted(path: &Path, prompt: &str) {
+pub(super) fn prompted(path: &Path, prompt: &str) {
     let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), 1, 1);
     enc.set_color(png::ColorType::Rgb);
     enc.add_text_chunk("parameters".into(), format!("{prompt}\nNegative prompt: bear\nSteps: 15")).unwrap();
@@ -23,9 +23,9 @@ fn prompted(path: &Path, prompt: &str) {
 }
 
 /// Searches for `text` and returns the names shown once nothing is read.
-fn found(h: &mut Harness, text: &str) -> Vec<String> {
+pub(super) fn found(h: &mut Harness, text: &str) -> Vec<String> {
     h.update(|r, cx| r.search.update(cx, |s, cx| s.set_text(text, cx)));
-    let idle = |r: &Rosier| r.reading_prompts.is_none().then_some(());
+    let idle = |r: &Rosier| r.reading.prompts.is_none().then_some(());
     assert!(h.wait_for(idle).is_some());
     h.read(|r| r.shown.iter().map(|&i| r.lib.entries[i].path.file_name().unwrap().to_string_lossy().into()).collect())
 }
@@ -77,7 +77,7 @@ fn turning_the_prompts_off_and_on_while_they_are_read(cx: &mut TestAppContext) {
     assert_eq!(found(&mut h, "fox"), ["001.png"]);
     let (shown, busy) = h.update(|r, cx| {
         r.toggle_search_prompts(cx);
-        (r.shown.len(), r.reading_prompts.is_some())
+        (r.shown.len(), r.reading.prompts.is_some())
     });
     assert_eq!((shown, busy), (0, true), "gone while the database is still at it");
     turn(&mut h, true);
@@ -151,4 +151,29 @@ fn private_mode_keeps_no_prompts(cx: &mut TestAppContext) {
     });
     assert_eq!(found(&mut h, "fox"), ["001.png"]);
     assert_eq!(kept(&mut h), 0);
+}
+
+/// A picture that could not be opened when it was looked in, as with its drive
+/// out, is looked in again once the library is read again. It took a new start.
+#[cfg(unix)]
+#[gpui::test]
+fn a_picture_that_could_not_be_opened_is_looked_in_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = generated(cx, "prompts-away");
+    let src = h.read(|r| r.lib.sources[0].path.clone());
+    let may_read = |mode| std::fs::set_permissions(src.join("001.png"), PermissionsExt::from_mode(mode)).unwrap();
+    may_read(0o000);
+    if std::fs::File::open(src.join("001.png")).is_ok() {
+        return; // The administrator reads everything.
+    }
+    turn(&mut h, true);
+    assert!(found(&mut h, "fox").is_empty());
+    assert_eq!(found(&mut h, "dusk"), ["002.png"], "the others are looked in");
+    // The search stays as it is, and nothing else changes in the library.
+    assert!(found(&mut h, "fox").is_empty());
+    may_read(0o644);
+    h.update(|r, cx| r.rescan(cx));
+    assert!(h.wait_for(|r| (r.shown.len() == 1 && r.reading.prompts.is_none()).then_some(())).is_some());
+    assert_eq!(found(&mut h, "fox"), ["001.png"]);
+    assert_eq!(kept(&mut h), 3);
 }

@@ -41,21 +41,33 @@ pub struct Video {
     stray_ticks: std::cell::Cell<u32>,
 }
 
+/// How far into a video its still is taken.
+pub const STILL_AT: &str = "10%";
+
 /// How a video plays in a tile, among up to a hundred others.
 ///
 /// Sixty 1080p videos showed their first pictures within 0.8 s this way and took
 /// 2.6 GB, against 1.3 s and 3.7 GB with the hardware decoder, which they wait
 /// for. The deblocking left out does not show in a picture that small.
-const LIGHT: [(&str, &str); 6] = [
+const LIGHT: [(&str, &str); 8] = [
     // Without a sound track. A muted one still opens the sound card and shows
     // in the system's mixer.
     ("audio", "no"),
     ("hwdec", "no"),
     ("vd-lavc-threads", "1"),
     ("vd-lavc-skiploopfilter", "all"),
+    // Scaling to a tile on four threads took no less time, and each held a part of
+    // the frame at its full width. Of the 38 MB of a 1080p video 10 were theirs.
+    ("zimg-threads", "1"),
+    // From the frame its still shows, a key frame. To the exact place, up to ten
+    // seconds were decoded first, and the picture jumped as it began to move.
+    ("hr-seek", "no"),
     ("demuxer-max-bytes", "4MiB"),
     ("demuxer-max-back-bytes", "0"),
 ];
+/// How far into a chapter, in seconds, mpv goes back to its start and not to the
+/// one before (its `chapter-seek-threshold`).
+pub const INTO_CHAPTER: f64 = 5.0;
 /// The pixels of a frame past which a video in a tile gets the hardware decoder
 /// after all, or every thread.
 const LIGHT_PIXELS: u64 = 2048 * 1152;
@@ -113,30 +125,27 @@ impl Video {
             ("volume", volume.as_str()),
             ("speed", speed.as_str()),
         ];
-        Self::open(path, looping, start, &sound, (640, 360), (false, false))
+        let start = (start > 0.0).then(|| format!("{start:.1}"));
+        Self::open(path, looping, start.as_deref(), &sound, (640, 360), (false, false))
     }
 
     /// Plays a video over and over without its sound track, for a tile.
     ///
-    /// Its frames fit `target`, from the first on, and are blurred with `soft`.
-    pub fn start_silent(
-        path: &Path,
-        start: f64,
-        target: (u32, u32),
-        soft: bool,
-    ) -> Result<(Self, async_channel::Receiver<Msg>)> {
-        Self::open(path, true, start, &LIGHT, target, (true, soft))
+    /// It starts from where the tile's still was taken, so the picture moves on.
+    /// Its frames fill `target`, from the first on. With `soft` they fit it, and
+    /// are blurred.
+    pub fn start_silent(path: &Path, target: (u32, u32), soft: bool) -> Result<(Self, async_channel::Receiver<Msg>)> {
+        Self::open(path, true, Some(STILL_AT), &LIGHT, target, (true, soft))
     }
 
     fn open(
         path: &Path,
         looping: bool,
-        start: f64,
+        start: Option<&str>,
         sound: &[(&str, &str)],
         target: (u32, u32),
         (light, soft): (bool, bool),
     ) -> Result<(Self, async_channel::Receiver<Msg>)> {
-        let start_at = format!("{start:.1}");
         let mut opts = vec![
             ("hwdec", crate::mpv::HWDEC_COPY),
             ("loop-file", if looping { "inf" } else { "no" }),
@@ -156,9 +165,7 @@ impl Video {
         // Only a resume point is passed: with "start=0" mpv seeks before the
         // first frame, needlessly, and an MPEG-TS file with a single keyframe
         // (it has no index to seek by) found nothing to show after it.
-        if start > 0.0 {
-            opts.push(("start", start_at.as_str()));
-        }
+        opts.extend(start.map(|at| ("start", at)));
         let player = Arc::new(Player::new(&opts)?);
         player.load_file(path)?;
         let shared = Arc::new(Shared {
@@ -506,7 +513,12 @@ fn run(
                 let _ = tx.force_send(Msg::Ended);
                 return;
             }
-            Event::Failed => {
+            // It has played, so it was sought past its end.
+            Event::NothingLeft if !first => {
+                let _ = tx.force_send(Msg::Ended);
+                return;
+            }
+            Event::Failed | Event::NothingLeft => {
                 let _ = tx.force_send(Msg::Failed);
                 return;
             }
@@ -549,7 +561,10 @@ fn run(
             let (vw, vh) = crate::mpv::stored_shape(stored, rotation);
             let t = target.load(Relaxed);
             let (tw, th) = ((t >> 32) as u32, (t & 0xffff_ffff) as u32);
-            let scale = (f64::from(tw) / f64::from(vw)).min(f64::from(th) / f64::from(vh));
+            let (across, down) = (f64::from(tw) / f64::from(vw), f64::from(th) / f64::from(vh));
+            // A tile is filled, and cuts off what is over. It is not worth more
+            // pixels than the video has.
+            let scale = if *light && !*soft { across.max(down).min(1.0) } else { across.min(down) };
             let (w, h) =
                 (((f64::from(vw) * scale).round() as u32).max(2), ((f64::from(vh) * scale).round() as u32).max(2));
             let (w, h) = crate::mpv::stored_shape((w, h), rotation);
@@ -614,6 +629,32 @@ mod tests {
         assert_eq!(out.as_deref(), Some("bt.1886"));
     }
 
+    /// One thread scales a tile's frame to the same picture as several.
+    #[test]
+    fn a_tile_looks_the_same_scaled_on_one_thread() {
+        if !crate::mpv::can_load() {
+            eprintln!("libmpv not found: skipped");
+            return;
+        }
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.webm");
+        let frame = |threads: &str| {
+            let opts: Vec<_> =
+                LIGHT.iter().map(|&(k, v)| if k == "zimg-threads" { (k, threads) } else { (k, v) }).collect();
+            let (video, rx) = Video::open(&clip, true, Some("1.0"), &opts, (48, 30), (true, false)).unwrap();
+            video.set_paused(true);
+            loop {
+                if let Msg::Frame { image, .. } = rx.recv_blocking().unwrap() {
+                    return image;
+                }
+            }
+        };
+        let (one, four) = (frame("1"), frame("4"));
+        // Half the video's size, with its shape.
+        assert_eq!((one.width, one.height, four.width, four.height), (48, 32, 48, 32));
+        assert!(one.pixels.iter().max() > one.pixels.iter().min(), "it has something to compare");
+        assert!(one.pixels == four.pixels);
+    }
+
     /// What was asked for before the first frame is done after it.
     #[test]
     fn a_seek_before_the_first_frame_is_done_after_it() {
@@ -630,6 +671,31 @@ mod tests {
         while (video.status().0 - 20.0).abs() > 1.5 {
             assert!(Instant::now() < deadline, "at {} s", video.status().0);
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// With no sound to be had, a video sought past its end has ended. mpv said
+    /// the sound failed, which showed as a file that cannot be opened.
+    #[test]
+    fn a_seek_past_the_end_without_sound_ends_the_video() {
+        if !crate::mpv::can_load() {
+            eprintln!("libmpv not found: skipped");
+            return;
+        }
+        // Its pictures last a second, its sound 30.
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tracks.mkv");
+        let no_sound = [("ao", "pcm"), ("ao-pcm-file", "/no/such/folder/sound.wav")];
+        let (video, rx) = Video::open(&clip, false, None, &no_sound, (64, 36), (false, false)).unwrap();
+        video.set_paused(true);
+        video.seek(10.0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Ended) => break,
+                Ok(Msg::Failed) => panic!("failed"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(Instant::now() < deadline, "never ended");
         }
     }
 
@@ -716,6 +782,8 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn measure_many_tiles() {
+        // As rosier starts.
+        crate::memory::trim();
         let env = |k: &str, or: &str| std::env::var(k).unwrap_or_else(|_| or.into());
         let n: usize = env("ROSIER_MANY", "60").parse().unwrap();
         let starters: usize = env("ROSIER_MANY_STARTERS", "32").parse().unwrap();
@@ -723,7 +791,8 @@ mod tests {
             std::fs::read_dir(env("ROSIER_MANY_DIR", ".")).unwrap().map(|e| e.unwrap().path()).collect();
         files.sort();
         let light = env("ROSIER_MANY_OPTS", "light") == "light";
-        let opts = env("ROSIER_MANY_OPTS", "");
+        // With "light", what is added to it.
+        let opts = env(if light { "ROSIER_MANY_MORE" } else { "ROSIER_MANY_OPTS" }, "");
         let opts: Vec<(&str, &str)> = opts.split_whitespace().filter_map(|o| o.split_once('=')).collect();
         let cpu = || {
             let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
@@ -744,8 +813,9 @@ mod tests {
                         let mut all = if light { LIGHT.to_vec() } else { vec![("audio", "no")] };
                         all.extend(&opts);
                         let side: u32 = env("ROSIER_MANY_SIDE", "320").parse().unwrap();
-                        let v = Video::open(&files[k % files.len()], true, 2.0, &all, (side, side), (light, false))
-                            .unwrap();
+                        let v =
+                            Video::open(&files[k % files.len()], true, Some("2.0"), &all, (side, side), (light, false))
+                                .unwrap();
                         v.0.want_glass(false);
                         playing.lock().unwrap().push((v, None::<f64>, 0u32));
                     }

@@ -16,6 +16,8 @@ use gpui::{
 mod controls;
 mod filter;
 mod folder_colors;
+mod follow;
+mod gates;
 pub(crate) mod hide;
 mod library;
 mod marks;
@@ -24,8 +26,9 @@ mod models;
 mod names;
 mod page_thumbs;
 mod presses;
-mod readers;
+pub(crate) mod readers;
 mod recent;
+mod rescan;
 mod restore;
 mod saved_query;
 mod sidebar;
@@ -33,6 +36,7 @@ mod split;
 mod tags;
 pub(crate) mod tile_play;
 mod tiles;
+mod writer;
 
 use marks::{note_place, plays_listed};
 pub(crate) use menus::PaneMenu;
@@ -42,7 +46,8 @@ pub(crate) use folder_colors::FolderMenu;
 
 use crate::library::{KindFilter, Library, Orientation, Scope, SortBy, Subfolders};
 use crate::media::Kind;
-use crate::pane::{Pane, PaneSource, Rng};
+use crate::pane::{Pane, PaneSource};
+use crate::queue::Rng;
 use crate::render_images::{swap_image, to_render_image};
 use crate::session::Session;
 use crate::thumbcache::{self, ThumbCache};
@@ -200,6 +205,31 @@ fn no_backdrop() -> bool {
     false
 }
 
+/// Has quitting wait for what was given to a writer through `given` to be
+/// saved, a few seconds at most, as another program may keep the database busy.
+/// The writer drops the other end of `done` as it ends.
+///
+/// It is registered on the app, not the view, so it runs even when the view is
+/// gone. Not in tests, whose background tasks only run between steps.
+fn wait_at_quit<T: 'static>(
+    given: async_channel::Sender<T>,
+    done: std::sync::mpsc::Receiver<()>,
+    cx: &mut Context<Rosier>,
+) {
+    #[cfg(not(test))]
+    {
+        let app: &mut gpui::App = cx;
+        app.on_app_quit(move |_| {
+            given.close();
+            let _ = done.recv_timeout(Duration::from_secs(5));
+            async {}
+        })
+        .detach();
+    }
+    #[cfg(test)]
+    let _ = (given, done, cx);
+}
+
 pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -240,6 +270,8 @@ pub(crate) enum Mark {
     SavedQueryDelete(i64),
     /// Where a video stopped, and how long it is.
     Watch(i64, db::Watch),
+    /// A video or book is not finished after all.
+    Unfinished(i64),
     /// Which parts of a video were watched, and for how long.
     Heat(i64, Vec<f32>),
     /// The A-B loop of a video, or none any more.
@@ -248,8 +280,9 @@ pub(crate) enum Mark {
     Turn(PathBuf, u8),
     /// Pages of a book bookmarked (true) or not any more, in one change.
     Bookmarks(PathBuf, Vec<(usize, bool)>),
-    /// The pages of a book set alone in a spread (Shift+B).
-    Shift(PathBuf, crate::library::BookShift),
+    /// The pages of a book set alone in a spread (Shift+B)
+    /// or skipped, as they were and as they are now.
+    Shift(PathBuf, crate::library::BookShift, crate::library::BookShift),
     /// The book view of a folder or book (None: one item at a time).
     Layout(PathBuf, Option<i64>),
     /// Whether the margins of a book are cropped.
@@ -261,14 +294,74 @@ pub(crate) enum Mark {
     ForgetPrivate(Vec<PathBuf>),
     /// Every prompt kept for the search.
     ForgetPrompts,
+    /// Nothing to save. Says that all given before it is, or failed.
+    Saved(async_channel::Sender<()>),
+    /// Nothing to save. Has those that failed tried again.
+    Again,
 }
 
+/// Files given from outside that open in a pane once the library has them.
+struct Opening {
+    /// In the library's order. Several are a list of their own.
+    files: Vec<PathBuf>,
+    pane: usize,
+    /// A read of the library that took them in is over, so one still missing is not
+    /// there.
+    read: bool,
+}
+
+impl Opening {
+    fn new(files: Vec<PathBuf>, pane: usize) -> Self {
+        Self { files, pane, read: false }
+    }
+
+    /// Which entries of `lib` they are, once they can open. Several wait for each
+    /// other until they are read.
+    fn found(&self, lib: &Library) -> Option<Vec<usize>> {
+        let found: Vec<usize> = self.files.iter().filter_map(|f| lib.find(f)).collect();
+        (!found.is_empty() && (self.read || found.len() == self.files.len())).then_some(found)
+    }
+}
+
+/// The pictures, videos and books among `paths`, by the path the library keeps them
+/// by and in its order.
+fn given_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let files = paths.iter().filter(|p| p.is_file() && crate::media::kind_of(p).is_some());
+    let mut files: Vec<PathBuf> = files.map(|f| crate::media::canonical_or_original(f)).collect();
+    files.sort_by(|a, b| crate::media::natural_cmp(a, b));
+    files.dedup();
+    files
+}
+
+impl Mark {
+    /// The file of the library it is about, by its number there.
+    fn id(&self) -> Option<i64> {
+        match self {
+            Self::Rating(id, _)
+            | Self::Favorite(id, _)
+            | Self::Hidden(id, _)
+            | Self::Nsfw(id, _)
+            | Self::AutoNsfw(id, _)
+            | Self::TagAdd(id, _)
+            | Self::TagRemove(id, _)
+            | Self::Watch(id, _)
+            | Self::Unfinished(id)
+            | Self::Heat(id, _)
+            | Self::Loop(id, _) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// See `Rosier::list_shown`.
+type ListShown = (Scope, Subfolders, KindFilter, Orientation, SortBy, Option<crate::library::Dir>, crate::query::Query);
+
 pub struct Rosier {
-    #[cfg(test)]
-    pub(crate) test_prefetch_completed: usize,
     /// How many times the grid's files were listed.
     #[cfg(test)]
     pub(crate) test_recomputed: usize,
+    #[cfg(test)]
+    pub(crate) test_loads: usize,
     #[cfg(test)]
     pub(crate) test_decode_completed: HashMap<&'static str, usize>,
     #[cfg(test)]
@@ -280,7 +373,7 @@ pub struct Rosier {
     pub(crate) db_path: PathBuf,
     /// What the user marked or set, for the one writer that saves it in the
     /// order given (see `start_marks`).
-    marks: async_channel::Sender<Mark>,
+    marks: async_channel::Sender<(Mark, Option<PathBuf>)>,
     /// The last save that failed, shown for a while over the viewer too.
     pub(crate) save_error: Option<String>,
     pub(crate) lib: Library,
@@ -311,17 +404,8 @@ pub struct Rosier {
     pub(crate) orientation: Orientation,
     /// The counts of the sidebar while an orientation is chosen.
     pub(crate) narrowed: Option<crate::library::Narrowed>,
-    /// How many files' shapes are still to be read for it.
-    pub(crate) reading_sizes: Option<usize>,
-    /// The kind of file they are read of, and what stops the reading.
-    size_reader: Option<(KindFilter, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
-    /// Files whose shape could not be read, as they were then.
-    size_failed: HashMap<i64, crate::media::Version>,
     /// The counts in `narrowed` are from before a file was marked.
     pub(crate) narrowed_stale: bool,
-    /// When the files were last listed as shapes came in, and how long to wait
-    /// with the next time.
-    sizes_listed: Option<(std::time::Instant, std::time::Duration)>,
     /// The menu of the filter buttons that is open.
     pub(crate) filter_menu: Option<crate::ui_orient_filter::Filter>,
     /// The pointer is on the filter buttons.
@@ -346,8 +430,6 @@ pub struct Rosier {
     pub(crate) subfolders: Subfolders,
     /// Width the grid's rows fill, tiles and the gap after each, in px.
     pub(crate) grid_w: f32,
-    /// Reading picture shapes for the justified grid in the background.
-    reading_shapes: bool,
     /// Shapes came in since the justified rows were packed.
     reflow: bool,
     /// When the justified rows were last packed again for shapes.
@@ -461,18 +543,6 @@ pub struct Rosier {
     /// Set when the keys moved the sidebar's cursor, so that it scrolls into
     /// view.
     pub(crate) side_cursor_moved: bool,
-    /// Dates taken are being read in the background.
-    reading_taken: bool,
-    /// How many pictures are still to be looked in for a prompt, while prompts
-    /// are read or deleted in the background, one of these at a time.
-    pub(crate) reading_prompts: Option<usize>,
-    /// The prompts kept in the database were read, or are being.
-    prompts_loaded: bool,
-    /// The prompts kept in the database are to be deleted.
-    prompts_to_forget: bool,
-    /// Goes up each time the search in prompts is turned off, so that a read
-    /// under way then gives nothing and writes nothing.
-    prompts_turn: Arc<std::sync::atomic::AtomicU32>,
     /// Slideshow pictures cross-fade into the next one (a toggle in the
     /// controls).
     pub(crate) fade: bool,
@@ -481,10 +551,12 @@ pub struct Rosier {
     /// O shows red over the clipped highlights of the picture on screen and
     /// blue over its clipped shadows. Off each time rosier starts.
     pub(crate) show_clipping: bool,
-    counting_pages: bool,
-    /// Books whose pages could not be counted, not tried again this run.
-    pages_failed: HashSet<i64>,
     /// Small pictures of bookmarked pages for the book menu, by page path.
+    /// The book's own page the filmstrip's menu is for, and where it was opened,
+    /// in the strip's area.
+    pub(crate) menu_page: (usize, f32),
+    /// How far the open table of contents is scrolled.
+    pub(crate) contents_scroll: gpui::ScrollHandle,
     pub(crate) bookmark_thumbs: HashMap<PathBuf, Option<Arc<RenderImage>>>,
     /// Zooming or panning one pane does the same in the others showing a
     /// picture (Y, or the link in the toolbar), to compare them side by side.
@@ -507,6 +579,12 @@ pub struct Rosier {
     public_scope: Option<Scope>,
     /// Split pane waiting for the user to pick something in the grid.
     pub(crate) picking_for: Option<usize>,
+    /// The user asked to pick for it, from the pane. Otherwise it is only the
+    /// first empty one.
+    pub(crate) pick_asked: bool,
+    /// The tile the player was left at, and the list it is in. Opened again from
+    /// there, the panes go on as they were.
+    left_at: Option<(i64, ListShown)>,
 
     pub(crate) thumbs: ThumbCache<Arc<RenderImage>>,
     /// The viewer's own, while the library's are blurred or too small for it.
@@ -562,6 +640,10 @@ pub struct Rosier {
     /// Folders a drop added to the library in private mode, forgotten when
     /// rosier quits.
     private_sources: Vec<PathBuf>,
+    /// The folders looked at that files given in private mode are in.
+    private_looked: Vec<PathBuf>,
+    /// The files given in private mode, and not in public since.
+    private_given: Vec<PathBuf>,
     /// Set once they are forgotten, as rosier quits.
     private_forgotten: bool,
     /// The pane under the pointer. The controls and the cursor hide when
@@ -581,6 +663,9 @@ pub struct Rosier {
     /// must not open it again.
     menu_closed_at: Option<(gpui::Point<gpui::Pixels>, &'static str)>,
     pub(crate) pointer_moved_at: Instant,
+    /// When a key or the mouse was last used, or a video or a slideshow last
+    /// ran. By the clock of the PC, which goes on while it sleeps.
+    pub(crate) used_at: std::time::SystemTime,
     /// Whether controls were drawn in the last frame (for the idle timer).
     pub(crate) controls_shown: bool,
     /// Where the pointer is over the filmstrip (window x), for its
@@ -629,6 +714,13 @@ pub struct Rosier {
     pub(crate) interval_repeated: bool,
     /// Two panes side by side instead of stacked (stacked fits wide video better).
     pub(crate) split_side: bool,
+    /// The user chose how many panes there are in this run.
+    pub(crate) split_chosen: bool,
+    /// What each pane showed, by its place, before a file only looked at.
+    pub(crate) panes_before: HashMap<usize, crate::session::PaneState>,
+    /// The places of the panes that stayed empty as rosier started with a file
+    /// to open, which are saved with what they showed the last time.
+    pub(crate) not_back: HashSet<usize>,
     pub(crate) panes: Vec<Pane>,
     pub(crate) focused: usize,
     pub(crate) rng: Rng,
@@ -657,9 +749,9 @@ pub struct Rosier {
     /// The last session's files are all gone. This is checked in the background
     /// at start, as stat can block on a drive that is unplugged or asleep.
     session_files_gone: bool,
-    /// A dropped file outside the library and the pane it goes to, opened once
-    /// its folder is read.
-    open_when_found: Option<(PathBuf, usize)>,
+    /// The files given from outside that wait for the library to have them, one for
+    /// each pane they are to open in.
+    opening: Vec<Opening>,
     /// The folders of files opened from outside the library, with their files
     /// (without subfolders), to step through while rosier runs.
     ///
@@ -706,17 +798,11 @@ pub struct Rosier {
     pub(crate) pane_menu: Option<(usize, PaneMenu)>,
     /// The narrow top bar's "…" menu is open.
     pub(crate) top_more: bool,
-    /// Whether video lengths are being read in the background.
-    pub(crate) probing: bool,
-    /// Videos whose length could not be read, not tried again this run.
-    pub(crate) probe_failed: HashSet<i64>,
     /// The line of the info panel copied last, its text and when, while it says
     /// so.
     pub(crate) copied: Option<(String, String, std::time::Instant)>,
-    /// Pictures that could not be opened for the date they were taken or their
-    /// size, as with their drive out. They are tried again once the library
-    /// changes.
-    pub(crate) unread: HashSet<i64>,
+    /// What is read from the files in the background.
+    pub(crate) reading: readers::Readers,
 
     /// The search box over the sidebar, and what it narrows the grid to.
     pub(crate) search: Entity<crate::search::SearchInput>,
@@ -730,6 +816,8 @@ pub struct Rosier {
     pub(crate) keys_back: bool,
     /// When a drag of the slider of the blur last reached the thumbnails.
     blurred_at: Option<Instant>,
+    /// The physical pixels in one of the window's, as it was drawn last.
+    pub(crate) scale: f32,
     /// Counts what was picked for its screen, so that only the last is kept.
     pub(crate) lock_pick: u32,
     /// What it asks for, if there is one.
@@ -818,11 +906,12 @@ impl Rosier {
             }
         })
         .detach();
+        Self::watch_keys(cx);
         let mut this = Self {
             #[cfg(test)]
-            test_prefetch_completed: 0,
-            #[cfg(test)]
             test_recomputed: 0,
+            #[cfg(test)]
+            test_loads: 0,
             #[cfg(test)]
             test_decode_completed: HashMap::new(),
             #[cfg(test)]
@@ -850,10 +939,6 @@ impl Rosier {
             kind: KindFilter::All,
             orientation: Orientation::All,
             narrowed: None,
-            reading_sizes: None,
-            sizes_listed: None,
-            size_reader: None,
-            size_failed: HashMap::new(),
             narrowed_stale: false,
             filter_menu: None,
             over_filters: false,
@@ -867,7 +952,6 @@ impl Rosier {
             justified: false,
             subfolders: Subfolders::Included,
             grid_w: 0.0,
-            reading_shapes: false,
             reflow: false,
             last_reflow: None,
             reflow_waiting: false,
@@ -936,8 +1020,8 @@ impl Rosier {
             fade: true,
             show_info: false,
             show_clipping: false,
-            counting_pages: false,
-            pages_failed: HashSet::new(),
+            menu_page: (0, 0.0),
+            contents_scroll: gpui::ScrollHandle::new(),
             bookmark_thumbs: HashMap::new(),
             sync_view: false,
             sync_settings: false,
@@ -946,14 +1030,9 @@ impl Rosier {
             split_wide: false,
             private: false,
             public_scope: None,
-            reading_taken: false,
-            reading_prompts: None,
-            prompts_loaded: false,
-            // Unless the setting is on (see `read_prompts`). A start with it off
-            // finishes a deletion that the last one did not get to.
-            prompts_to_forget: true,
-            prompts_turn: Default::default(),
             picking_for: None,
+            pick_asked: false,
+            left_at: None,
             thumbs: ThumbCache::new(),
             strip_thumbs: ThumbCache::apart(),
             viewer_apart: false,
@@ -974,6 +1053,8 @@ impl Rosier {
             pip: None,
             pip_opening: false,
             private_sources: Vec::new(),
+            private_looked: Vec::new(),
+            private_given: Vec::new(),
             private_forgotten: false,
             hover_pane: None,
             wheel_rest: 0.0,
@@ -982,6 +1063,7 @@ impl Rosier {
             window_was_active: false,
             menu_closed_at: None,
             pointer_moved_at: Instant::now(),
+            used_at: std::time::SystemTime::now(),
             controls_shown: false,
             strip_x: None,
             bar_hover: None,
@@ -1002,6 +1084,9 @@ impl Rosier {
             interval_held: None,
             interval_repeated: false,
             split_side: false,
+            split_chosen: false,
+            panes_before: HashMap::new(),
+            not_back: HashSet::new(),
             panes: vec![Pane::empty()],
             focused: 0,
             rng: Rng::seeded(),
@@ -1016,7 +1101,7 @@ impl Rosier {
             hold_glides: false,
             restore: None,
             session_files_gone: false,
-            open_when_found: None,
+            opening: Vec::new(),
             looked: Default::default(),
             set_aside: Default::default(),
             early,
@@ -1039,41 +1124,23 @@ impl Rosier {
             tile_hover_seq: 0,
             pane_menu: None,
             top_more: false,
-            probing: false,
-            probe_failed: HashSet::new(),
             copied: None,
-            unread: HashSet::new(),
+            reading: readers::Readers::default(),
             search,
             query: crate::query::Query::default(),
             focus,
             locked: None,
             keys_back: false,
             blurred_at: None,
+            scale: 1.0,
             lock_pick: 0,
             password: None,
         };
-        if let Some(s) = Session::load(&session::file(&this.db_path), this.session()) {
-            this.saved_session = s.to_text();
-            this.apply_view(&s);
-            let s = Session { in_player: s.in_player && !s.settings.start_in_library, ..s };
-            if s.in_player {
-                this.check_session_files(&s, cx);
-            }
-            this.restore = Some(s);
-        }
-        // A file on the command line (a double-click) opens in the viewer
-        // once its folder is indexed, instead of the last session's panes.
-        let file = initial
-            .iter()
-            .find(|p| p.is_file() && crate::media::kind_of(p).is_some())
-            .map(|f| crate::media::canonical_or_original(f));
-        // Its folder is only looked at, unless the library holds it already
+        this.take_last_session(cx);
+        this.take_given(&initial);
+        // A folder given is only looked at, unless the library holds it already
         // (see `load_library`).
         let folders: Vec<PathBuf> = initial.iter().filter(|p| p.is_dir()).cloned().collect();
-        if let Some(f) = file {
-            this.restore = None;
-            this.open_when_found = Some((f, 0));
-        }
         this.password = crate::lock::read(&this.db_path);
         this.check_lock_picture(cx);
         if this.password.is_some() {
@@ -1084,6 +1151,53 @@ impl Rosier {
         this
     }
 
+    /// Does not put the last session's panes back, as files given open in place of
+    /// them.
+    fn leave_last_session(&mut self) {
+        if self.restore.take().is_some() {
+            self.not_back = self.panes_before.keys().copied().collect();
+        }
+    }
+
+    /// Takes the view and the settings of the last session. Its panes open once
+    /// the library is read.
+    fn take_last_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = Session::load(&session::file(&self.db_path), self.session()) {
+            self.saved_session = s.to_text();
+            self.apply_view(&s);
+            let s = Session { in_player: s.in_player && !s.settings.start_in_library, ..s };
+            if s.in_player {
+                self.check_session_files(&s, cx);
+            }
+            self.restore = Some(s);
+        }
+    }
+
+    /// Notes the files given on the command line, or that what was given is not
+    /// there.
+    fn take_given(&mut self, initial: &[PathBuf]) {
+        // A file on the command line (a double-click) opens in the viewer
+        // once its folder is indexed, instead of the last session's panes.
+        let files = given_files(initial);
+        // Asked for what is not there: the library says so, in place of the last
+        // session's pictures.
+        if let Some(gone) = initial.first().filter(|_| !initial.iter().any(|p| p.exists())) {
+            if let Some(s) = &mut self.restore {
+                s.in_player = false;
+            }
+            let name = gone.file_name().unwrap_or(gone.as_os_str()).to_string_lossy().into_owned();
+            self.sync_note = Some(if self.settings.hide_file_names {
+                i18n::t("pane.reason_missing").to_string()
+            } else {
+                i18n::tf("status.source_missing", &[("name", name)])
+            });
+        }
+        if !files.is_empty() {
+            self.leave_last_session();
+            self.opening.push(Opening::new(files, 0));
+        }
+    }
+
     /// Shows the picture or book decoded since rosier started (see `Early`)
     /// from the first frame on, alone in its list.
     ///
@@ -1091,13 +1205,16 @@ impl Rosier {
     /// and the folder's list first cost one or two frames. A book in the
     /// library waits for it all the same, to open where it was left.
     fn show_early(&mut self, cx: &mut Context<Self>) {
-        let (Some(early), Some((file, _))) = (&self.early, &self.open_when_found) else { return };
+        // Several files wait for the list of them.
+        let (Some(early), Some([file])) = (&self.early, self.opening.first().map(|o| o.files.as_slice())) else {
+            return;
+        };
         let Some(outside) = early.outside() else { return self.show_alone(&file.clone(), cx) };
         let file = file.clone();
         cx.spawn(async move |this, cx| {
             if outside.recv().await == Ok(true) {
                 let _ = this.update(cx, |this, cx| {
-                    let waits = this.open_when_found.as_ref().is_some_and(|(f, _)| *f == file);
+                    let waits = this.opening.iter().any(|o| o.files == [file.clone()]);
                     if waits && this.lib.entries.is_empty() {
                         this.show_alone(&file, cx);
                     }
@@ -1148,29 +1265,18 @@ impl Rosier {
         self.panes
             .iter()
             .filter_map(|p| p.book.as_ref())
-            .filter_map(|(b, _)| self.lib.entries.get(*b))
+            .filter_map(|b| self.lib.entries.get(b.entry))
             .map(|e| e.path.clone())
             .collect()
     }
 
-    pub(crate) fn tick(&mut self, cx: &mut Context<Self>) {
-        self.ticks = self.ticks.wrapping_add(1);
-        // A page turned or scrolled under the magnifier.
-        self.update_loupe(cx);
-        if self.ticks.is_multiple_of(5) {
-            self.save_session();
-            // A book left open keeps its drive from being ejected.
-            let shown = self.books_on_screen();
-            cx.background_executor().spawn(async move { crate::book::close_unused(Instant::now(), &shown) }).detach();
-        }
-        // A source that is not watched (a drive not plugged in at start, or
-        // taken out since) and is there now is watched from now on, and
-        // read. In the library too, where the user waits for its files.
-        // This looks at each source off this thread, so a network drive
-        // that does not answer does not hold up the window.
-        if self.ticks.is_multiple_of(150)
-            && let Some(check) = self.watch.as_ref().and_then(crate::watch::Watch::missed_one_is_back)
-        {
+    /// A source that is not watched (a drive not plugged in at start, or
+    /// taken out since) and is there now is watched from now on, and
+    /// read. In the library too, where the user waits for its files.
+    /// This looks at each source off this thread, so a network drive
+    /// that does not answer does not hold up the window.
+    fn look_for_missed_source(&self, cx: &mut Context<Self>) {
+        if let Some(check) = self.watch.as_ref().and_then(crate::watch::Watch::missed_one_is_back) {
             cx.spawn(async move |this, cx| {
                 let back = cx.background_executor().spawn(async move { check() }).await;
                 let _ = this.update(cx, |this, cx| {
@@ -1182,31 +1288,14 @@ impl Rosier {
             })
             .detach();
         }
-        self.turn_tiles(cx);
-        let away = self.screen != Screen::Split && self.pip.is_none();
-        for p in self.panes.iter().filter(|p| p.paused || away) {
-            if let Some(v) = &p.video {
-                v.keep_paused();
-            }
-        }
-        if away {
-            return;
-        }
+    }
+
+    /// Takes over where the panes' videos are, and what has been watched of them.
+    /// Tells whether something plays, and whether something shown changed.
+    fn follow_videos(&mut self, now: i64) -> (bool, bool) {
         let mut changed = false;
-        self.end_fades(cx);
-        // Videos blur the strip under the controls only while they show.
-        let shown: Vec<bool> = (0..self.panes.len()).map(|ix| self.controls_visible(ix)).collect();
-        for (p, on) in self.panes.iter().zip(shown) {
-            if let Some(v) = &p.video {
-                v.want_glass(on);
-            }
-        }
-        // A tile preview stops once the library is left.
-        let on_row = self.recent.as_ref().is_some_and(RecentRow::flipping);
-        if self.screen != Screen::Browse && self.tile_play.is_some() && !on_row {
-            self.hover_tile(None, (0, 0), cx);
-        }
-        let now = now_secs();
+        // Not one whose last file went.
+        let mut runs = self.panes.iter().any(|p| p.slideshow && !p.paused && p.current().is_some());
         for p in &mut self.panes {
             // The file the video was opened from is still the one listed
             // (not written over by a new export since).
@@ -1219,6 +1308,8 @@ impl Rosier {
                 // Playback since the last tick counts toward the profile;
                 // a jump (a seek) does not.
                 let last = p.time.0;
+                // Not one that waits for its file.
+                runs |= !p.paused && pos != last;
                 if !self.private
                     && !p.opened_private
                     && plays_listed
@@ -1256,6 +1347,53 @@ impl Rosier {
                     self.watch_unsaved.extend(note_place(&mut self.lib, &mut self.dropped_places, p, (pos, dur), now));
                 }
             }
+        }
+        (runs, changed)
+    }
+
+    pub(crate) fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticks = self.ticks.wrapping_add(1);
+        self.lock_when_left(cx);
+        self.early.take_if(|e| e.left());
+        // A page turned or scrolled under the magnifier.
+        self.update_loupe(cx);
+        if self.ticks.is_multiple_of(5) {
+            self.save_session();
+            // A book left open keeps its drive from being ejected.
+            let shown = self.books_on_screen();
+            cx.background_executor().spawn(async move { crate::book::close_unused(Instant::now(), &shown) }).detach();
+        }
+        if self.ticks.is_multiple_of(150) {
+            self.look_for_missed_source(cx);
+        }
+        self.note_scroll();
+        self.turn_tiles(cx);
+        let away = self.screen != Screen::Split && self.pip.is_none();
+        for p in self.panes.iter().filter(|p| p.paused || away) {
+            if let Some(v) = &p.video {
+                v.keep_paused();
+            }
+        }
+        if away {
+            return;
+        }
+        self.end_fades(cx);
+        // Videos blur the strip under the controls only while they show.
+        let shown: Vec<bool> = (0..self.panes.len()).map(|ix| self.controls_visible(ix)).collect();
+        for (p, on) in self.panes.iter().zip(shown) {
+            if let Some(v) = &p.video {
+                v.want_glass(on);
+            }
+        }
+        // A tile preview stops once the library is left.
+        let on_row = self.recent.as_ref().is_some_and(RecentRow::flipping);
+        if self.screen != Screen::Browse && self.tile_play.is_some() && !on_row {
+            self.hover_tile(None, (0, 0), cx);
+        }
+        let now = now_secs();
+        let (runs, mut changed) = self.follow_videos(now);
+        if runs {
+            self.used(cx);
         }
         changed |= self.note_book_pages(now);
         if self.ticks.is_multiple_of(25) {
@@ -1313,11 +1451,11 @@ impl Rosier {
         });
         [
             (self.indexing, "indexing"),
-            (self.probing, "video lengths"),
-            (self.reading_taken, "dates taken"),
-            (self.reading_prompts.is_some(), "prompts"),
-            (self.reading_shapes, "picture sizes"),
-            (self.counting_pages, "book pages"),
+            (self.reading.lengths, "video lengths"),
+            (self.reading.taken, "dates taken"),
+            (self.reading.prompts.is_some(), "prompts"),
+            (self.reading.shapes, "picture sizes"),
+            (self.reading.pages, "book pages"),
             (self.colors_busy(), "folder colors"),
             (self.ambient_loading || backdrop, "backdrop"),
             (self.thumbs.pending > 0 || self.strip_thumbs.pending > 0, "thumbnails"),
@@ -1353,18 +1491,35 @@ impl Rosier {
 
     /// Shows `note` in the status bar for a few seconds.
     pub(crate) fn flash_note(&mut self, note: String, cx: &mut Context<Self>) {
-        self.sync_note = Some(note.clone());
+        self.show_a_while(|r| &mut r.sync_note, note, cx);
+    }
+
+    /// Puts `note` where `place` says for a few seconds, or until another one is
+    /// put there.
+    fn show_a_while(&mut self, place: fn(&mut Self) -> &mut Option<String>, note: String, cx: &mut Context<Self>) {
+        *place(self) = Some(note.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTE_SHOWN).await;
             let _ = this.update(cx, |this, cx| {
-                if this.sync_note.as_ref() == Some(&note) {
-                    this.sync_note = None;
+                if place(this).as_ref() == Some(&note) {
+                    *place(this) = None;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Opens `paths`, given to the rosier that runs by the system (the Finder's
+    /// "Open With").
+    pub(crate) fn open_given(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        // The first screen asks for folders. A file opens all the same, as one
+        // given at the start does.
+        if self.screen == Screen::Onboarding && !given_files(paths).is_empty() {
+            self.screen = Screen::Browse;
+        }
+        self.dropped(paths, None, cx);
     }
 
     /// Takes files or folders dropped on the window, or on pane `pane`.
@@ -1390,8 +1545,8 @@ impl Rosier {
             return;
         }
         let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
-        let file = paths.iter().find(|p| p.is_file() && crate::media::kind_of(p).is_some());
-        let covered = |p: &std::path::Path| self.lib.sources.iter().any(|s| p.starts_with(&s.path));
+        let files = given_files(&paths);
+        let covered = |p: &std::path::Path| db::source_of(&self.lib.sources, p).is_some();
         // In private mode not a folder that holds a library folder. Adding
         // it would take that folder's files over, and the parent would stay
         // in the library for good. It is shown as far as the library has it.
@@ -1402,14 +1557,35 @@ impl Rosier {
         // in a library folder (saved there a moment ago) goes in first and
         // opens, as from the command line, without waiting for a rescan.
         let mut read = false;
-        if let Some(f) = file {
+        // What a folder only looked at holds leaves nothing on the disk, if that was
+        // in private mode.
+        let held = |f: &std::path::Path| crate::library::held_by(&self.lib.sources, &self.lib.excluded, f);
+        let folders: Vec<PathBuf> =
+            files.iter().filter(|f| !held(f)).filter_map(|f| f.parent()).map(PathBuf::from).collect();
+        if self.private {
+            self.private_looked.extend(folders);
+            self.private_given.extend(files.iter().cloned());
+        } else {
+            self.private_looked.retain(|d| !folders.contains(d));
+            self.private_given.retain(|f| !files.contains(f));
+        }
+        if !files.is_empty() {
+            // Given while the library is read for the first time.
+            self.leave_last_session();
             let ix = pane.unwrap_or(self.focused);
-            match self.lib.find(f) {
-                Some(i) => self.play_file(ix, i, cx),
-                None => {
-                    read = true;
-                    self.open_when_found = Some((f.clone(), ix));
-                }
+            // One only looked at is read again when it was written over since.
+            let as_it_was = |i: &usize| {
+                let e = &self.lib.entries[*i];
+                let now = || crate::media::entry(e.path.clone(), || std::fs::metadata(&e.path).ok());
+                crate::library::kept(e.id) || now().is_some_and(|now| now.same_version(e))
+            };
+            let found: Vec<usize> = files.iter().filter_map(|f| self.lib.find(f)).filter(as_it_was).collect();
+            if found.len() == files.len() {
+                self.play_files(ix, found, files.len() > 1, cx);
+            } else {
+                read = true;
+                self.opening.retain(|o| o.pane != ix);
+                self.opening.push(Opening::new(files, ix));
             }
         } else if let Some(dir) = dirs.first() {
             if self.screen == Screen::Split {
@@ -1417,7 +1593,7 @@ impl Rosier {
             }
             self.screen = Screen::Browse;
             self.bar_hover = None;
-            self.picking_for = pane;
+            (self.picking_for, self.pick_asked) = (pane, pane.is_some());
             self.set_scope(Scope::Folder(dir.clone()), cx);
         }
         // In private mode a drop leaves no trace: what it added to the
@@ -1443,11 +1619,21 @@ impl Rosier {
         self.private_sources.retain(|d| !add.iter().any(|a| d.starts_with(a)));
     }
 
+    /// Whether the library holds the file at `path`, or the book it is a page of.
+    fn held(&self, path: &std::path::Path) -> bool {
+        crate::library::held_by(&self.lib.sources, &self.lib.excluded, path)
+    }
+
     /// Whether the file at `path` is in a folder added in private mode. What is
     /// made of it stays off the disk after the mode too, as the folder is
     /// forgotten on quit.
     pub(crate) fn in_private_source(&self, path: &std::path::Path) -> bool {
-        self.private_sources.iter().any(|dir| path.starts_with(dir))
+        // A page of a book there is not in the folder itself.
+        let looked = || {
+            let given = path.ancestors().any(|p| self.private_given.iter().any(|f| f == p));
+            given || path.ancestors().skip(1).any(|dir| self.private_looked.iter().any(|d| d == dir))
+        };
+        self.private_sources.iter().any(|dir| path.starts_with(dir)) || (looked() && !self.held(path))
     }
 
     /// Forgets the folders a drop added in private mode (see `dropped`), as
@@ -1526,17 +1712,26 @@ impl Rosier {
             self.scope = Scope::All;
         }
         let dir = self.lib.sources.iter().find(|s| s.id == id).map(|s| s.path.clone());
+        let dir_asked = dir.clone();
         let gone = move |this: &mut Self, files: Vec<crate::media::Entry>| {
             let ids: HashSet<i64> = files.iter().map(|e| e.id).collect();
             crate::thumb::forget_all(files);
             this.lib.source_removed(&ids);
             if let Some(dir) = &dir {
                 this.forget_recent_under(dir);
+                if this.private_sources.contains(dir) {
+                    crate::turn::forget_in(dir);
+                }
             }
             this.watch_unsaved.retain(|id, _| !ids.contains(id));
             this.heat_unsaved.retain(|id| !ids.contains(id));
         };
-        self.change_db(move |conn| db::remove_source(conn, id), gone, cx);
+        // Another rosier may have taken it out, and added one that has its number.
+        let same = move |s: &db::Source| s.id == id && dir_asked.as_ref() == Some(&s.path);
+        let remove = move |conn: &rusqlite::Connection| {
+            if db::sources(conn)?.iter().any(same) { db::remove_source(conn, id) } else { Ok(Vec::new()) }
+        };
+        self.change_db(remove, gone, cx);
     }
 
     /// Whether pane `ix` shows its current item, so stars and favorites given
@@ -1581,47 +1776,63 @@ impl Rosier {
         current: Option<PathBuf>,
         next: Option<usize>,
         kept: Option<Vec<usize>>,
+        moved: &std::collections::HashMap<usize, usize>,
     ) -> bool {
         let Some(source) = self.panes[ix].source.clone() else { return false };
         let items = match kept {
             Some(items) if self.panes[ix].listed => items,
-            _ => self.lib.items_for(&source),
+            _ => {
+                let mut items = self.lib.items_for(&source);
+                // A hidden file opened from outside, which the folder leaves out.
+                if let Some(i) = self.panes[ix].asked.as_ref().and_then(|f| self.lib.find(f))
+                    && let Err(at) = items.binary_search(&i)
+                {
+                    items.insert(at, i);
+                }
+                items
+            }
         };
         let found = current.as_ref().and_then(|p| items.iter().position(|&k| self.lib.entries[k].path == *p));
         if let Some(at) = next.filter(|_| found.is_none()).and_then(|n| items.iter().position(|&k| k == n)) {
-            self.panes[ix].pos = at;
+            self.panes[ix].go_to(at);
         }
-        self.panes[ix].replace_items(items, found, current.is_some())
+        self.panes[ix].replace_items(items, None, found, current.is_some(), |i| moved.get(&i).copied())
     }
 
     /// Plays entry `i` in pane `ix`, with the rest of its folder (or of the
     /// favorites, when picked from there) queued around it.
     pub(crate) fn play_in_pane(&mut self, ix: usize, i: usize, cx: &mut Context<Self>) {
-        self.play(ix, i, false, cx);
+        self.play(ix, i, None, cx);
     }
 
-    /// Plays entry `i`, a file given from outside (the command line, or dropped
-    /// on the window), in pane `ix` with the rest of its folder.
+    /// Plays the entries `given` from outside (the command line, or dropped on the
+    /// window) in pane `ix`. One plays with the rest of its folder. Where `several`
+    /// were given they are a list of their own, also when one is left of them.
     ///
     /// What the library happens to list has nothing to do with it, and right
     /// after start the library lists the file alone.
-    fn play_file(&mut self, ix: usize, i: usize, cx: &mut Context<Self>) {
-        self.play(ix, i, true, cx);
+    fn play_files(&mut self, ix: usize, given: Vec<usize>, several: bool, cx: &mut Context<Self>) {
+        if let Some(&first) = given.first() {
+            self.play(ix, first, Some((given, several)), cx);
+        }
     }
 
     /// Plays entry `i` in the first pane as a file opened from a file manager.
     #[cfg(test)]
     pub(crate) fn open_from_outside_for_test(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.play_file(0, i, cx);
+        self.play_files(0, vec![i], false, cx);
     }
 
-    fn play(&mut self, ix: usize, i: usize, from_outside: bool, cx: &mut Context<Self>) {
+    fn play(&mut self, ix: usize, i: usize, given: Option<(Vec<usize>, bool)>, cx: &mut Context<Self>) {
+        let from_outside = given.is_some();
+        let several = given.filter(|(_, several)| *several).map(|(given, _)| given);
+        let is_given = several.is_some();
         // Chosen after a file dropped from outside, so that one, still
         // being read, does not take the pane when it is.
-        if self.open_when_found.as_ref().is_some_and(|(_, j)| *j == ix) {
-            self.open_when_found = None;
-        }
-        let source = if !from_outside && self.scope == Scope::Favorites && self.lib.is_favorite(i) {
+        self.opening.retain(|o| o.pane != ix);
+        // The favorites leave out one that is hidden or only looked at.
+        let picked = !from_outside && self.scope == Scope::Favorites && self.lib.is_favorite(i);
+        let source = if picked && self.lib.favorite_entries().contains(&i) {
             PaneSource::Favorites
         } else {
             match self.lib.path(i).and_then(|p| p.parent()) {
@@ -1635,14 +1846,21 @@ impl Rosier {
         // shown, a favorite video does not come next. Otherwise the
         // picture's folder.
         let from_grid = !from_outside && self.screen == Screen::Browse && self.shown.contains(&i);
-        let mut items = if from_grid { self.stacks.opened(&self.shown) } else { self.lib.items_for(&source) };
+        let own_list = from_grid || several.is_some();
+        let mut items = match several {
+            Some(given) => given,
+            None if from_grid => self.stacks.opened(&self.shown),
+            None => self.lib.items_for(&source),
+        };
+        let mut asked = None;
         // A hidden file opened from outside: its folder's list leaves it
         // out, but it is the one asked for (folder lists are in path order,
         // as entry indices are).
-        if !from_grid
+        if !own_list
             && let Err(at) = items.binary_search(&i)
             && matches!(source, PaneSource::Folder(_))
         {
+            asked = self.lib.path(i).map(PathBuf::from);
             items.insert(at, i);
         }
         let pos = items.iter().position(|&k| k == i).unwrap_or(0);
@@ -1658,9 +1876,12 @@ impl Rosier {
             pane.folder_layout = remembered;
         }
         pane.source = Some(source);
-        pane.items = items;
-        pane.unshuffled = None;
-        pane.listed = from_grid;
+        pane.open_list(items, pos);
+        pane.listed = own_list;
+        pane.given = is_given;
+        pane.asked = asked;
+        pane.kinds = if from_grid { self.kind } else { KindFilter::All };
+        pane.forget_begun();
         pane.jump(pos);
         // One opened from outside at a start that is locked waits.
         pane.paused = self.locked.is_some();
@@ -1674,6 +1895,10 @@ impl Rosier {
         self.set_focus(ix);
         self.resume_videos();
         self.load_current(ix, cx);
+        // The others too, not shown since rosier started in the library.
+        if self.screen == Screen::Split {
+            self.load_waiting_beside(Some(ix), cx);
+        }
         self.note_opened(ix);
         cx.notify();
     }
@@ -1681,8 +1906,20 @@ impl Rosier {
     /// Opens entry `i` from the grid: into the pane being picked for, or the
     /// focused pane.
     pub(crate) fn open(&mut self, i: usize, cx: &mut Context<Self>) {
+        let as_left = |(id, list): &(i64, ListShown)| self.lib.entries[i].id == *id && self.list_shown() == *list;
+        // Picture in picture may have gone on to another file since.
+        let there = self.panes.get(self.focused).and_then(|p| p.current()).map(|k| self.stacks.tile_of(k)) == Some(i);
+        if there && self.pip.is_none() && !self.pick_asked && self.left_at.as_ref().is_some_and(as_left) {
+            self.go_split(cx);
+            return;
+        }
         let ix = self.picking_for.unwrap_or(self.focused).min(self.panes.len() - 1);
         self.play_in_pane(ix, i, cx);
+    }
+
+    /// What picks and orders the tiles of the library now.
+    fn list_shown(&self) -> ListShown {
+        (self.scope.clone(), self.subfolders, self.kind, self.orientation, self.sort, self.sort_dir, self.query.clone())
     }
 
     /// Opens or closes the info panel in every pane (I).
@@ -2174,6 +2411,15 @@ impl Rosier {
         });
     }
 
+    /// Has the next picture chosen open in pane `ix`, shown by picture in
+    /// picture.
+    pub(crate) fn aim_pip(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.set_focus(ix);
+        // The empty pane that was waiting for one waits no more.
+        self.picking_for = None;
+        cx.notify();
+    }
+
     /// Brings the main window forward on the library, ready to send a file to
     /// the focused PiP pane.
     pub(crate) fn show_library_for_pip(&mut self, cx: &mut Context<Self>) {
@@ -2212,6 +2458,7 @@ impl Rosier {
     }
 
     pub(crate) fn go_browse(&mut self, picking_for: Option<usize>, cx: &mut Context<Self>) {
+        self.pick_asked = picking_for.is_some();
         // Leaving a split with empty panes: the next pick fills the first one.
         self.picking_for = picking_for
             .or_else(|| (self.split() > 1).then(|| self.panes.iter().position(|p| p.source.is_none())).flatten());
@@ -2223,9 +2470,11 @@ impl Rosier {
             // Asked of the list, not of the grid's rows: a rescan while the
             // viewer was open moved the entries, and the rows are rebuilt
             // (revealing the selection) only when the grid draws again.
+            self.left_at = None;
             let last = self.panes.get(self.focused).and_then(|p| p.current());
             if let Some(i) = last.map(|i| self.stacks.tile_of(i)).filter(|i| self.shown.contains(i)) {
                 self.select(i);
+                self.left_at = Some((self.lib.entries[i].id, self.list_shown()));
                 // Where the grid was when a rescan came is not where to go
                 // back to: the rebuild reveals the file chosen here.
                 self.resize_anchor = None;
@@ -2330,7 +2579,8 @@ impl Render for Rosier {
         // rosier draws its own title bar (see ui::decorations).
         let csd = ui::own_titlebar(window);
         self.titlebar_h = if csd { ui::TITLEBAR_H } else { 0.0 };
-        self.settle_viewer_thumbs(window.scale_factor(), cx);
+        self.scale = window.scale_factor();
+        self.settle_viewer_thumbs(self.scale, cx);
         if self.screen != Screen::Split {
             self.close_recent(cx);
             self.let_go_of_strip();
@@ -2441,6 +2691,7 @@ impl Render for Rosier {
                 }
             }))
             // First, so it hears a press before what the press closes.
+            .child(crate::ui_lock::watch_mouse(cx.entity().downgrade()))
             .child(self.second_press(cx))
             .child(self.files_after_a_key())
             .child(self.side_buttons(cx))

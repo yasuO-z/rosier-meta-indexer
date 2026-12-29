@@ -21,6 +21,13 @@ fn undo_time() -> Duration {
     Duration::from_secs(5)
 }
 
+/// The files a pane goes through, and their order from before a shuffle.
+pub(super) type Order = (Vec<usize>, Option<Vec<usize>>);
+
+pub(super) fn order_of(p: &Pane) -> Order {
+    (p.items.clone(), p.unshuffled.clone())
+}
+
 /// What Delete hid last in the viewer.
 pub(crate) struct JustHidden {
     /// The file, and the RAW files that went with it.
@@ -62,7 +69,30 @@ impl Queue {
     }
 }
 
+/// `places` in a list that was `before` and took new files in since, as `after`.
+/// Each stays behind the file it was behind.
+fn moved_along(places: &mut [(usize, usize)], before: &[usize], after: &[usize]) {
+    for (n, (place, _)) in places.iter_mut().enumerate() {
+        // Those hidden with it came before it and are not in the lists.
+        let rest = place.saturating_sub(n);
+        let behind = rest.checked_sub(1).and_then(|k| before.get(k));
+        let at = behind.and_then(|file| after.iter().position(|k| k == file)).map_or(0, |k| k + 1);
+        *place = at + n;
+    }
+}
+
 impl JustHidden {
+    /// Takes note that the pane at `place` took new files in. Its list, and the
+    /// order from before a shuffle, went from `before` to `after`.
+    pub(super) fn took_in(&mut self, place: usize, before: &Order, after: &Order) {
+        for queue in self.queues.iter_mut().filter(|q| q.place == place) {
+            moved_along(&mut queue.places, &before.0, &after.0);
+            if let (Some(places), Some(was), Some(now)) = (&mut queue.unshuffled, &before.1, &after.1) {
+                moved_along(places, was, now);
+            }
+        }
+    }
+
     /// Takes note that the pane at `place` goes through another list now.
     pub(crate) fn leave(&mut self, place: usize) {
         for queue in self.queues.iter_mut().filter(|q| q.place == place) {
@@ -111,8 +141,7 @@ fn take_out(p: &mut Pane, files: &[usize]) -> Option<Queue> {
     let order = p.unshuffled.as_deref().map(without);
     // Past the last one it is the one before.
     let next = (p.pos - before).min(items.len().saturating_sub(1));
-    p.replace_items(items, Some(next), true);
-    p.unshuffled = order;
+    p.replace_items(items, order, Some(next), true, Some);
     Some(queue)
 }
 
@@ -215,23 +244,34 @@ impl Rosier {
         cx.notify();
     }
 
-    /// The pictures of a folder side by side in pane `ix`. None when it shows
+    /// The pictures of a folder read as pages on screen in pane `ix`, two side by side
+    /// or one. None when it shows
     /// something else.
-    fn pair_shown(&self, ix: usize) -> Option<Vec<PathBuf>> {
+    pub(crate) fn pair_shown(&self, ix: usize) -> Option<Vec<PathBuf>> {
+        Some(self.pair_versions(ix)?.into_iter().map(|e| e.path).collect())
+    }
+
+    /// The same, as the files are now.
+    pub(crate) fn pair_versions(&self, ix: usize) -> Option<Vec<crate::media::Entry>> {
         let p = &self.panes[ix];
-        let picture = p.current().is_some_and(|i| self.lib.entries[i].kind == crate::media::Kind::Image);
-        let pairs = picture && p.book.is_none() && p.layout.is_some_and(|l| l.spread && !l.vertical);
+        let kind = |i: usize| self.lib.entries.get(i).map(|e| e.kind);
+        let picture = p.current().and_then(kind) == Some(crate::media::Kind::Image);
+        let pairs = picture && p.book.is_none() && p.layout.is_some_and(|l| !l.vertical);
         let (pages, _) = self.book_view(ix).filter(|_| pairs)?;
-        Some(pages.into_iter().map(|e| e.path).collect())
+        Some(pages)
     }
 
     /// Reads the two pages side by side in pane `ix` again when they are no
     /// longer those of `before`, as its list changed and with it what goes
-    /// beside what. Returns whether they are others.
-    fn pair_again(&mut self, ix: usize, before: Option<Vec<PathBuf>>, cx: &mut Context<Self>) -> bool {
+    /// beside what. Returns whether they are others. A column gets the pages it
+    /// lacks.
+    pub(super) fn pair_again(&mut self, ix: usize, before: Option<Vec<PathBuf>>, cx: &mut Context<Self>) -> bool {
         let others = before.is_some() && self.pair_shown(ix) != before;
         if others {
             self.reload_current(ix, cx);
+        } else if self.strip_at(ix).is_some() {
+            // Pages that moved up in a column.
+            self.fill_strip(ix, cx);
         }
         others
     }
@@ -271,8 +311,7 @@ impl Rosier {
                     let p = &mut aside.pane;
                     let (items, order) = with_back(p, queue, &files);
                     let at = p.current().and_then(|i| items.iter().position(|&k| k == i));
-                    p.replace_items(items, at.or(Some(p.pos)), true);
-                    p.unshuffled = order;
+                    p.replace_items(items, order, at.or(Some(p.pos)), true, Some);
                 }
                 continue;
             };
@@ -297,8 +336,7 @@ impl Rosier {
             let at = to.and_then(|i| items.iter().position(|&k| k == i));
             p.source.clone_from(&queue.source);
             p.listed = queue.listed;
-            p.replace_items(items, at, true);
-            p.unshuffled = order;
+            p.replace_items(items, order, at, true, Some);
             if back && files[0].is_some() {
                 p.shown = None;
                 self.load_current(ix, cx);

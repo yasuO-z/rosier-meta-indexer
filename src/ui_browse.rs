@@ -4,18 +4,16 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, HoverListenerMode, MouseButton, SharedString, Transformation, Window, div,
-    img, list, percentage, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, HoverListenerMode, SharedString, Window, div, img, list, prelude::*, px,
 };
 
-use crate::app::{FolderMenu, Rosier};
+use crate::app::Rosier;
 use crate::assets::Icon;
-use crate::folder_colors::Color;
 use crate::i18n::clock;
 use crate::i18n::{human_size, t, tf, thousands};
 use crate::library::{Scope, SortBy, Subfolders};
 use crate::media::Kind;
-use crate::ui::{DrawnAs, button, glass, glass_sheen, icon, segment, segmented};
+use crate::ui::{DrawnAs, button, icon, segment, segmented};
 use crate::ui_scrollbar::Bar;
 use crate::{grid, theme};
 
@@ -24,27 +22,6 @@ pub(crate) const SEARCH_W: f32 = 240.0;
 /// The row the search box takes above the tiles when rosier draws no title
 /// bar, which is its 8 px margin and its 26 px height (`search.rs`).
 const SEARCH_ROW_H: f32 = 34.0;
-
-/// A folder's colors after its name, as dots. They are the ones the sidebar
-/// shows, each over the edge of the one before, as Finder draws them.
-fn color_dots(colors: &[Color]) -> Div {
-    let dots = crate::folder_colors::shown(colors).iter().enumerate().map(|(k, &color)| {
-        div().size(px(8.0)).rounded_full().bg(theme::folder_color(color)).when(k > 0, |dot| dot.ml(px(-3.0)))
-    });
-    div().flex_none().flex().flex_row().children(dots)
-}
-
-/// The name of a folder in its row. With an `alias`, that is in its place, and
-/// the name shows while the pointer is on the row (`group`).
-fn named(group: Option<&'static str>, name: String, alias: Option<String>) -> Div {
-    let place = div().min_w_0();
-    let (Some(alias), Some(group)) = (alias, group) else { return place.truncate().child(name) };
-    place
-        .flex_grow_1()
-        .relative()
-        .child(div().truncate().group_hover(group, |s| s.opacity(0.0)).child(alias))
-        .child(div().absolute().inset_0().truncate().opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(name))
-}
 
 impl Rosier {
     /// The library's ambient backdrop, which is the stage and on it the
@@ -68,184 +45,14 @@ impl Rosier {
     }
 
     pub(crate) fn render_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let vp = window.viewport_size();
-        self.sidebar_shown = theme::sidebar_fit(self.sidebar_w, f32::from(vp.width));
-        let side_w = if self.sidebar_visible { self.sidebar_shown + theme::GUTTER } else { 0.0 };
-        self.inspector_shown = theme::inspector_fit(f32::from(vp.width), side_w);
-        let insp_w = if self.inspector_visible { self.inspector_shown + theme::GUTTER } else { 0.0 };
-        let main_w = f32::from(vp.width) - side_w - insp_w - 2.0 * theme::GUTTER;
-        let avail = (main_w - 2.0 * theme::GRID_PAD).max(120.0);
-        let (cols, cell_w) = grid::columns(avail, self.tile_size, theme::TILE_GAP);
-        if self.sidebar_drag.is_some() && !self.justified && cols != self.cols {
-            self.anchor_top_left();
-        }
-        (self.cols, self.cell_w) = (cols, cell_w);
-        self.grid_w = avail + theme::TILE_GAP;
-        if self.justified {
-            // Rows as tall as the slider's tile; their widths follow the
-            // pictures.
-            self.cell_w = (self.tile_size + theme::TILE_GAP).round();
-        }
-        // Without a title bar of rosier's the search box takes a row above
-        // the tiles.
-        let search_row = if self.titlebar_h == 0.0 { SEARCH_ROW_H } else { 0.0 };
-        self.grid_h =
-            f32::from(vp.height) - self.titlebar_h - 2.0 * theme::GUTTER - theme::STATUS_H - 16.0 - search_row;
-        // Thumbnails at least as sharp as the tiles they fill.
-        let side = crate::thumb::side_for(self.cell_w * window.scale_factor());
-        // Justified tiles want the whole picture, not its middle square.
-        let side = if self.justified { side | crate::thumb::WHOLE } else { side };
-        self.set_thumb_side(side, cx);
-        self.ensure_rows();
-        // Rows are laid out after this returns; send their wanted thumbnails
-        // to the workers once the frame is done.
-        let scale = window.scale_factor();
-        let ambient_size = crate::glass::target_size(
-            // Sized to the library under the title bar; stretched over both.
-            (f32::from(vp.width) * scale, (f32::from(vp.height) - self.titlebar_h).max(1.0) * scale),
-            (4096, 4096),
-        );
-        cx.defer_in(window, move |this, _, cx| {
-            // A tile scrolled out of sight gets no pointer-leave: a video
-            // playing or a book flipping there stops here.
-            let off = |i: Option<usize>| i.is_some_and(|i| !this.thumbs.visible.contains(&i));
-            if off(this.tile_hovered) || off(this.tile_play.as_ref().map(|tp| tp.entry)) {
-                this.hover_tile(None, (0, 0), cx);
-            }
-            this.tiles_drawn(cx);
-            this.want_rows_ahead();
-            this.flush_wanted();
-            this.count_pages(cx);
-            this.read_browse_info(cx);
-            this.update_ambient(ambient_size, cx);
-        });
-
+        self.lay_out_grid(window, cx);
+        self.load_after_drawing(window, cx);
         // Rows drawn this frame say which tiles are on screen.
         self.thumbs.begin_frame();
 
-        let view = cx.entity();
-        let grid: AnyElement = if self.loaded && self.shown.is_empty() && !self.indexing {
-            div()
-                .flex_grow_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme::text_faint())
-                .child(t("grid.empty"))
-                .into_any_element()
-        } else {
-            let zoom_view = cx.entity().downgrade();
-            div()
-                .relative()
-                .flex_grow_1()
-                .flex()
-                .flex_col()
-                // Inset from the panel's rounded corners: gpui clips to the
-                // rectangle, so tiles must not reach into the corners.
-                .pt(px(8.0))
-                .pb(px(4.0))
-                .child(
-                    list(self.list.clone(), move |ix, _window, app| {
-                        view.update(app, |this, cx| this.render_row(ix, cx))
-                    })
-                    .flex_grow_1(),
-                )
-                .children(self.scrollbar(cx))
-                .children(self.month_label(cx))
-                // Ctrl + wheel or a pinch resizes tiles. Caught in the capture
-                // phase so the list does not scroll at the same time.
-                .child(
-                    gpui::canvas(
-                        // Hears nothing under a dialog or a menu, which lie over it.
-                        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-                        move |bounds, hitbox: gpui::Hitbox, window, _| {
-                            // Around the tile under the pointer: it stays put.
-                            let resize = move |factor: f32, at: gpui::Point<gpui::Pixels>, app: &mut gpui::App| {
-                                let _ = zoom_view.update(app, |this, cx| {
-                                    this.resize_tiles(
-                                        factor,
-                                        f32::from(at.x - bounds.origin.x) - theme::GRID_PAD,
-                                        f32::from(at.y - bounds.origin.y),
-                                    );
-                                    cx.notify();
-                                });
-                                app.stop_propagation();
-                            };
-                            let resize_by_pinch = resize.clone();
-                            let pinched = hitbox.clone();
-                            window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, app| {
-                                if phase == gpui::DispatchPhase::Capture && pinched.should_handle_scroll(window) {
-                                    resize_by_pinch(crate::ui_split::pinch_factor(ev.delta), ev.position, app);
-                                }
-                            });
-                            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, app| {
-                                if phase != gpui::DispatchPhase::Capture
-                                    || !crate::keys::shortcut(&ev.modifiers)
-                                    || !hitbox.should_handle_scroll(window)
-                                {
-                                    return;
-                                }
-                                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                                if dy != 0.0 {
-                                    resize(if dy > 0.0 { 1.08 } else { 1.0 / 1.08 }, ev.position, app);
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .into_any_element()
-        };
-
-        // PiP open: files clicked here go to a PiP pane; pick which.
-        let pip_banner = self.pip.is_some().then(|| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px(px(theme::GRID_PAD))
-                .h(px(40.0))
-                .flex_none()
-                .bg(theme::accent_soft())
-                .border_b_1()
-                .border_color(theme::line())
-                .text_sm()
-                .child(icon(Icon::Pip, 16.0, theme::accent()))
-                .child(div().flex_grow_1().child(t("grid.pip_banner")))
-                .child(segmented().children((0..self.panes.len()).map(|k| {
-                    segment(("pip-target", k), self.focused == k).h(px(22.0)).child((k + 1).to_string()).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_focus(k);
-                            cx.notify();
-                        }),
-                    )
-                })))
-        });
-        let banner = self.picking_for.map(|ix| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px(px(theme::GRID_PAD))
-                .h(px(40.0))
-                .flex_none()
-                .bg(theme::accent_soft())
-                .text_sm()
-                .child(icon(Icon::Split4, 16.0, theme::accent()))
-                .child(div().flex_grow_1().child(tf("grid.pick_banner", &[("n", (ix + 1).to_string())])))
-                .child(
-                    button("pick-cancel")
-                        .child(t("grid.pick_cancel"))
-                        .on_click(cx.listener(|this, _, _, cx| this.go_split(cx))),
-                )
-        });
-
+        let grid = self.render_grid(cx);
         let bulk_bar = (!self.selected_set.is_empty()).then(|| self.render_bulk_bar(cx));
         let filter_chips = self.render_filter_chips(cx);
-
         let grid_panel = div()
             .flex_grow_1()
             .min_h_0()
@@ -256,8 +63,8 @@ impl Rosier {
             .border_1()
             .border_color(theme::glass_edge())
             .overflow_hidden()
-            .children(pip_banner)
-            .children(banner)
+            .children(self.pip_banner(cx))
+            .children(self.pick_banner(cx))
             .children(bulk_bar)
             .children(filter_chips)
             // Without a title bar of rosier's (a Linux desktop draws it, or
@@ -298,835 +105,174 @@ impl Rosier {
             .into_any_element()
     }
 
-    /// The strip between the sidebar and the grid. Dragging it sets the
-    /// sidebar's width.
-    fn render_sidebar_edge(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
-        let follow = gpui::canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                crate::ui_controls::follow_drag(
-                    window,
-                    view,
-                    |this| this.sidebar_drag.is_some(),
-                    |this, at, _| {
-                        if let Some((from_x, from_w)) = this.sidebar_drag {
-                            this.sidebar_pull = from_w + f32::from(at.x) - from_x;
-                            this.sidebar_w = this.sidebar_pull.clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
-                        }
-                    },
-                    |this, _| {
-                        // Pulled well past the narrowest width: the sidebar
-                        // closes, as its button closes it, and opens again
-                        // at the width it had before the drag.
-                        if let Some((_, from_w)) = this.sidebar_drag.take()
-                            && this.sidebar_pull < theme::SIDEBAR_CLOSE
-                        {
-                            this.sidebar_w = from_w;
-                            this.sidebar_visible = false;
-                        }
-                    },
-                );
-            },
-        );
-        div()
-            .id("side-edge")
-            .group("side-edge")
-            .absolute()
-            .top(px(theme::GUTTER))
-            .bottom(px(theme::GUTTER))
-            .left(px(theme::GUTTER + self.sidebar_shown))
-            .w(px(theme::GUTTER))
-            .flex()
-            .justify_center()
-            .cursor(gpui::CursorStyle::ResizeColumn)
-            .child(follow.absolute().size_full())
-            .child(
-                div()
-                    .w(px(2.0))
-                    .h_full()
-                    .rounded_full()
-                    .bg(theme::text_faint())
-                    .when(self.sidebar_drag.is_none(), |d| d.opacity(0.0).group_hover("side-edge", |s| s.opacity(1.0))),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                    this.sidebar_drag = Some((f32::from(ev.position.x), this.sidebar_shown));
-                    this.sidebar_pull = this.sidebar_shown;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
+    /// Fits the columns, or the rows, and the thumbnails' size to the window.
+    fn lay_out_grid(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        self.sidebar_shown = theme::sidebar_fit(self.sidebar_w, f32::from(vp.width));
+        let side_w = if self.sidebar_visible { self.sidebar_shown + theme::GUTTER } else { 0.0 };
+        self.inspector_shown = theme::inspector_fit(f32::from(vp.width), side_w);
+        let insp_w = if self.inspector_visible { self.inspector_shown + theme::GUTTER } else { 0.0 };
+        let main_w = f32::from(vp.width) - side_w - insp_w - 2.0 * theme::GUTTER;
+        let avail = (main_w - 2.0 * theme::GRID_PAD).max(120.0);
+        let (cols, cell_w) = grid::columns(avail, self.tile_size, theme::TILE_GAP);
+        if self.sidebar_drag.is_some() && !self.justified && cols != self.cols {
+            self.anchor_top_left();
+        }
+        (self.cols, self.cell_w) = (cols, cell_w);
+        self.grid_w = avail + theme::TILE_GAP;
+        if self.justified {
+            // Rows as tall as the slider's tile; their widths follow the
+            // pictures.
+            self.cell_w = (self.tile_size + theme::TILE_GAP).round();
+        }
+        // Without a title bar of rosier's the search box takes a row above
+        // the tiles.
+        let search_row = if self.titlebar_h == 0.0 { SEARCH_ROW_H } else { 0.0 };
+        self.grid_h =
+            f32::from(vp.height) - self.titlebar_h - 2.0 * theme::GUTTER - theme::STATUS_H - 16.0 - search_row;
+        // Thumbnails at least as sharp as the tiles they fill.
+        let side = crate::thumb::side_for(self.cell_w * window.scale_factor());
+        // Justified tiles want the whole picture, not its middle square.
+        let side = if self.justified { side | crate::thumb::WHOLE } else { side };
+        self.set_thumb_side(side, cx);
+        self.ensure_rows();
     }
 
-    /// The menu of the sidebar folder `dir`, if it is open.
-    ///
-    /// A right-click opens "Open in" and "Color ▸" where it was, and the colors
-    /// show to the right of "Color ▸" while the pointer is on it. C opens the
-    /// colors alone, below the folder's row, which is the menu's parent.
-    fn render_folder_menu(&self, dir: &Path, cx: &Context<Self>) -> Option<Div> {
-        let menu = self.folder_menu.as_ref().filter(|menu| menu.dir == dir)?;
-        let column = |panel: gpui::Stateful<Div>| panel.occlude().p_1().flex().flex_col();
-        let colors_panel = menu.colors.then(|| {
-            let colors = self.lib.colors_of(dir);
-            let row = |k: usize, label: &'static str, on: bool| {
-                crate::ui_menus::menu_row(format!("color-menu-{k}").into(), t(label).to_string(), on)
-                    .when(menu.cursor == Some(k), |row| row.bg(theme::raised_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick_color_menu_row(k, cx)))
-            };
-            let color_rows = Color::ALL.into_iter().enumerate().map(|(k, color)| {
-                row(k, color.label(), colors.contains(&color))
-                    .child(div().flex_none().size(px(10.0)).rounded_full().bg(theme::folder_color(color)))
-            });
-            let remove_all = div().mt_1().pt_1().border_t_1().border_color(theme::line()).child(row(
-                FolderMenu::REMOVE_ALL,
-                "color.remove_all",
-                false,
-            ));
-            column(crate::ui::menu_surface().id("color-menu").w(px(168.0))).children(color_rows).child(remove_all)
+    /// Has what the tiles drawn now still need read once the frame is done. Their
+    /// rows are laid out after `render_browse` returns.
+    fn load_after_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let scale = window.scale_factor();
+        let ambient_size = crate::glass::target_size(
+            // Sized to the library under the title bar; stretched over both.
+            (f32::from(vp.width) * scale, (f32::from(vp.height) - self.titlebar_h).max(1.0) * scale),
+            (4096, 4096),
+        );
+        cx.defer_in(window, move |this, _, cx| {
+            // A tile scrolled out of sight gets no pointer-leave: a video
+            // playing or a book flipping there stops here.
+            let off = |i: Option<usize>| i.is_some_and(|i| !this.thumbs.visible.contains(&i));
+            if off(this.tile_hovered) || off(this.tile_play.as_ref().map(|tp| tp.entry)) {
+                this.hover_tile(None, (0, 0), cx);
+            }
+            this.tiles_drawn(cx);
+            this.want_rows_ahead();
+            this.flush_wanted();
+            this.count_pages(cx);
+            this.read_browse_info(cx);
+            this.update_ambient(ambient_size, cx);
         });
-        let panel = if menu.top {
-            let keyed = |k: usize| menu.cursor == Some(k) && !menu.colors;
-            let open = crate::ui_menus::menu_row("folder-menu-open".into(), t(open_in_label()).to_string(), false)
-                .when(keyed(FolderMenu::OPEN), |row| row.bg(theme::raised_hover()))
-                .on_hover(cx.listener(|this, on: &bool, _, cx| {
-                    if *on {
-                        this.hover_folder_menu_color(false, cx);
-                    }
-                }))
-                .on_click(cx.listener(|this, _, _, cx| this.open_folder_in_file_manager(cx)));
-            let color = crate::ui_menus::menu_row("folder-menu-color".into(), t("folder.color").to_string(), false)
-                .when(keyed(FolderMenu::COLOR) || menu.colors, |row| row.bg(theme::raised_hover()))
-                .on_hover(cx.listener(|this, on: &bool, _, cx| {
-                    if *on {
-                        this.hover_folder_menu_color(true, cx);
-                    }
-                }))
-                .on_click(cx.listener(|this, _, _, cx| this.hover_folder_menu_color(true, cx)))
-                .child(icon(Icon::Chevron, 12.0, theme::text_faint()));
-            let top = column(crate::ui::menu_surface().id("folder-menu").w(px(208.0))).child(open).child(color);
-            // The colors hang from the "Color ▸" row, one row and the
-            // panel's padding down.
-            let beside = colors_panel.map(|colors| div().ml_1().mt(px(theme::ROW_H)).child(colors));
-            div().flex().flex_row().items_start().child(top).children(beside)
-        } else {
-            div().children(colors_panel)
-        };
-        // A press outside both panels closes the menu. Set on one panel,
-        // it closed the menu before a click on the other picked a color.
-        let panel = panel.id("folder-menu-panels").floats_as(|| "folder-menu".into()).occlude().on_mouse_down_out(
-            cx.listener(|this, ev, _, cx| {
-                this.menu_closed_by(ev, "folder-menu");
-                this.folder_menu = None;
-                this.keep_from_tiles(ev, cx);
-                cx.notify();
-            }),
-        );
-        let placed = gpui::anchored().snap_to_window_with_margin(px(8.0));
-        let placed = match menu.at {
-            Some(at) => placed.position(at),
-            None => placed,
-        };
-        Some(div().absolute().left(px(24.0)).top(px(theme::ROW_H)).child(gpui::deferred(placed.child(panel))))
     }
 
-    /// The arrow that closes the library folder `dir` (the `si`th), in the
-    /// margin left of its icon.
-    ///
-    /// It shows while the pointer is on the row, and always while the folder is
-    /// closed, so the rows of an open library look as they did before it could
-    /// close.
-    fn source_chevron(&self, si: usize, dir: &Path, cx: &Context<Self>) -> gpui::Stateful<Div> {
-        let open = !self.closed_sources.contains(dir);
-        let chevron = icon(Icon::Chevron, 10.0, theme::text_faint());
-        let chevron =
-            if open { chevron.with_transformation(Transformation::rotate(percentage(0.25))) } else { chevron };
-        let toggled = dir.to_path_buf();
-        div()
-            .drawn_as(move || format!("side-src-open-{si}"))
-            .id(("side-src-open", si))
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-7.0))
-            .w(px(12.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::R_BADGE))
-            .when(open, |d| d.opacity(0.0).group_hover("side-src", |s| s.opacity(1.0)))
-            .hover(|s| s.bg(theme::raised_hover()))
-            .child(chevron)
-            .tooltip(crate::ui::tip(t(if open { "tip.hide-subfolders" } else { "tip.show-subfolders" })))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_open_folder(&toggled);
-                cx.notify();
-            }))
-    }
-
-    /// Gives `row`, that of the sidebar folder `dir`, its menu, which a
-    /// right-click opens there.
-    fn with_folder_menu(&self, row: gpui::Stateful<Div>, dir: &Path, cx: &Context<Self>) -> gpui::Stateful<Div> {
-        let clicked = dir.to_path_buf();
-        row.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                this.open_folder_menu(clicked.clone(), ev.position, cx);
-            }),
-        )
-        .children(self.render_folder_menu(dir, cx))
-    }
-
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // A folder that left the sidebar takes its menu with it.
-        if let Some(menu) = &self.folder_menu
-            && !self.side_lists_folder(&menu.dir)
-        {
-            self.folder_menu = None;
-        }
-        if self.narrowed_stale {
-            self.count_narrowed();
-        }
-        let folder_menu_open = self.folder_menu.is_some();
-        // Rows with a hover action (`group` set) swap their count for the
-        // action in the same right-hand spot, so counts stay in one column.
-        let item = |id: SharedString,
-                    ic: Icon,
-                    (label, alias): (String, Option<String>),
-                    colors: &[Color],
-                    count: usize,
-                    active: bool,
-                    indent: f32,
-                    group: Option<&'static str>,
-                    path: Option<String>| {
-            let count_el = div().flex_none().text_xs().text_color(theme::text_faint()).child(thousands(count));
-            let count_el = match group {
-                Some(g) => count_el.group_hover(g, |s| s.opacity(0.0)),
-                None => count_el,
-            };
+    /// The tiles, with their scrollbar and the month scrolled to.
+    fn render_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        if self.loaded && self.shown.is_empty() && !self.indexing {
             div()
-                .drawn_as(|| id.to_string())
-                .id(id)
-                .relative()
-                .when_some(group, |d, g| d.group(g))
+                .flex_grow_1()
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap_2()
-                .h(px(theme::ROW_H))
-                .mb(px(2.0))
-                .pl(px(8.0 + indent))
-                .pr_2()
-                .mx_2()
-                .rounded(px(theme::RADIUS))
-                .text_sm()
-                .cursor_pointer()
-                .border_1()
-                .when(active, |d| {
-                    d.bg(theme::raised_active()).border_color(theme::glass_edge()).text_color(theme::text())
-                })
-                .when(!active, |d| {
-                    d.border_color(gpui::rgba(0x00000000))
-                        .text_color(theme::text_dim())
-                        .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
-                })
-                .child(icon(ic, 16.0, if active { theme::accent() } else { theme::text_faint() }))
-                .child(
-                    div()
-                        .flex_grow_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        // A folder's whole path shows over its name, not over
-                        // the row, so the buttons at its end keep their own
-                        // tooltips.
-                        .child(match path {
-                            // Not with its name hidden: that shows under the
-                            // pointer, and the folders above stay hidden.
-                            Some(_) if alias.is_some() => named(group, label, alias).into_any_element(),
-                            Some(path) => named(group, label, None)
-                                .id("name")
-                                // Not while the folder menu is open: the pointer
-                                // is still on the name, and the tooltip would
-                                // show over the menu.
-                                .when(!folder_menu_open, |name| name.tooltip(crate::ui::tip(path)))
-                                .into_any_element(),
-                            None => div().min_w_0().truncate().child(label).into_any_element(),
-                        })
-                        .children((!colors.is_empty()).then(|| color_dots(colors))),
-                )
-                .child(count_el)
-        };
-        let section = |label: &'static str| {
-            div()
-                .px_4()
-                .pt(px(20.0))
-                .pb(px(8.0))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .justify_center()
                 .text_color(theme::text_faint())
-                .child(label)
-        };
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        // "Library" header with the filters beside it.
-        rows.push(
+                .child(t("grid.empty"))
+                .into_any_element()
+        } else {
             div()
+                .relative()
+                .flex_grow_1()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pl_4()
-                .pr_3()
-                .pt_4()
-                .pb_2()
+                .flex_col()
+                // Inset from the panel's rounded corners: gpui clips to the
+                // rectangle, so tiles must not reach into the corners.
+                .pt(px(8.0))
+                .pb(px(4.0))
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_faint())
-                        .child(t("side.library")),
-                )
-                .child(self.filter_buttons(cx))
-                .into_any_element(),
-        );
-        let mut cursor_row = None;
-        for (scope, id, ic, label, n) in self.side_lists() {
-            let on = self.scope == scope;
-            let cursor = self.side_cursor.as_ref() == Some(&scope);
-            if cursor {
-                cursor_row = Some(rows.len());
-            }
-            rows.push(
-                item(id.into(), ic, (t(label).into(), None), &[], n, on, 0.0, None, None)
-                    .when(cursor, |d| d.border_color(theme::accent()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope.clone(), cx)))
-                    .into_any_element(),
-            );
-        }
-        rows.push(section(t("side.sources")).into_any_element());
-        for (si, src) in self.lib.sources.iter().enumerate() {
-            let path = src.path.clone();
-            let active = self.scope == Scope::Folder(path.clone());
-            let cursor = self.side_cursor == Some(Scope::Folder(path.clone()));
-            if cursor {
-                cursor_row = Some(rows.len());
-            }
-            let id = src.id;
-            rows.push(
-                item(
-                    format!("side-src-{si}").into(),
-                    Icon::Folder,
-                    (grid::source_name(src), self.row_alias(si, None)),
-                    self.lib.colors_of(&src.path),
-                    match &self.narrowed {
-                        Some(n) => n.source(si),
-                        None => self.lib.source_counts.get(si).map_or(0, |c| c.of(self.kind)),
-                    },
-                    active,
-                    0.0,
-                    Some("side-src"),
-                    Some(crate::media::shown(&src.path)),
-                )
-                .when(cursor, |d| d.border_color(theme::accent()))
-                .when(self.source_has_folders(si), |row| row.child(self.source_chevron(si, &src.path, cx)))
-                .map(|row| self.with_folder_menu(row, &src.path, cx))
-                .child(
-                    crate::ui::identified(("side-remove", si))
-                        .absolute()
-                        .right(px(8.0))
-                        .p_0p5()
-                        .rounded(px(theme::R_BADGE))
-                        .opacity(0.0)
-                        .group_hover("side-src", |s| s.opacity(1.0))
-                        .hover(|s| s.bg(theme::raised_hover()))
-                        .child(icon(Icon::Close, 12.0, theme::text_dim()))
-                        // Not while its dialog is open: the pointer is still
-                        // on the ×, and the tooltip would show over the dialog.
-                        .when(self.confirm_remove.is_none(), |d| d.tooltip(crate::ui::tip(t("tip.remove-folder"))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_remove = Some(id);
-                            cx.notify();
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_scope(Scope::Folder(path.clone()), cx)))
-                .into_any_element(),
-            );
-            // Not there, or partly unreadable: said under the folder, where
-            // its count would otherwise just look wrong.
-            if let Some(issue) = self.lib.source_issues.get(&id) {
-                rows.push(
-                    div()
-                        .id(("side-issue", si))
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap_1()
-                        .mx_2()
-                        .mb(px(4.0))
-                        .pl(px(8.0))
-                        .pr_2()
-                        .text_xs()
-                        .text_color(theme::danger())
-                        .child(div().flex_none().pt(px(1.0)).child(icon(Icon::Info, 12.0, theme::danger())))
-                        .child(div().flex_grow_1().min_w_0().child(issue.text()))
-                        .into_any_element(),
-                );
-            }
-            for (fi, f) in self.tree_rows(si) {
-                let open = self.open_folders.contains(&f.path);
-                let p = f.path.clone();
-                let active = self.scope == Scope::Folder(p.clone());
-                let cursor = self.side_cursor == Some(Scope::Folder(p.clone()));
-                if cursor {
-                    cursor_row = Some(rows.len());
-                }
-                let hide_path = p.clone();
-                let open_path = p.clone();
-                let deepest = theme::tree_indent_max(self.sidebar_shown);
-                let indent = theme::tree_indent(f.depth).min(deepest);
-                // A line down from each open folder above, under its arrow,
-                // as in VS Code.
-                let guides: Vec<f32> = (1..f.depth).map(theme::tree_indent).filter(|&x| x < indent).collect();
-                let full_path = crate::media::shown(&f.path);
-                let chevron = icon(Icon::Chevron, 12.0, theme::text_faint());
-                let chevron =
-                    if open { chevron.with_transformation(Transformation::rotate(percentage(0.25))) } else { chevron };
-                let chevron_tip = if open { "tip.hide-subfolders" } else { "tip.show-subfolders" };
-                rows.push(
-                    item(
-                        format!("side-f-{si}-{fi}").into(),
-                        Icon::Folder,
-                        (f.name.clone(), self.row_alias(si, Some(fi))),
-                        self.lib.colors_of(&f.path),
-                        self.narrowed.as_ref().map_or_else(|| f.count.of(self.kind), |n| n.folder(&f.path)),
-                        active,
-                        indent,
-                        Some("side-sub"),
-                        Some(full_path),
-                    )
-                    .children(guides.into_iter().map(|x| {
-                        div().absolute().top_0().bottom(px(-2.0)).left(px(x - 1.0)).w(px(1.0)).bg(theme::line())
-                    }))
-                    .when(cursor, |d| d.border_color(theme::accent()))
-                    .when(f.has_subfolders, |row| {
-                        row.child(
-                            div()
-                                .id(SharedString::from(format!("side-open-{si}-{fi}")))
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(indent - 8.0))
-                                .w(px(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(theme::R_BADGE))
-                                .hover(|s| s.bg(theme::raised_hover()))
-                                .child(chevron)
-                                .tooltip(crate::ui::tip(t(chevron_tip)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_open_folder(&open_path);
-                                    cx.notify();
-                                })),
-                        )
+                    list(self.list.clone(), move |ix, _window, app| {
+                        view.update(app, |this, cx| this.render_row(ix, cx))
                     })
-                    .map(|row| self.with_folder_menu(row, &f.path, cx))
-                    .child(
-                        crate::ui::identified(SharedString::from(format!("side-hide-{si}-{fi}")))
-                            .absolute()
-                            .right(px(8.0))
-                            .p_0p5()
-                            .rounded(px(theme::R_BADGE))
-                            .opacity(0.0)
-                            .group_hover("side-sub", |s| s.opacity(1.0))
-                            .hover(|s| s.bg(theme::raised_hover()))
-                            // An eye, as on a tile: open while the folder
-                            // shows, as the tile's is while its file does. It
-                            // hides (the hidden list shows it again), unlike
-                            // the source's ×, which takes the folder out of
-                            // the library.
-                            .child(icon(Icon::Eye, 12.0, theme::text_dim()))
-                            .tooltip(crate::ui::tip(t("tip.hide-folder")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.set_hidden(hide_path.clone(), true, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_scope(Scope::Folder(p.clone()), cx)))
-                    .into_any_element(),
-                );
-            }
-        }
-
-        // Tags section (below Sources, outside side_rows keyboard navigation).
-        let tag_counts = self.lib.tag_counts(self.kind);
-        let mode_label = match self.tag_mode {
-            crate::tags::TagMode::And => t("tags.mode-and"),
-            crate::tags::TagMode::Or => t("tags.mode-or"),
-        };
-        rows.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .pl_4()
-                .pr_3()
-                .pt(px(20.0))
-                .pb(px(8.0))
-                .child(
-                    div()
-                        .flex_grow_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_faint())
-                        .child(t("side.tags")),
+                    .flex_grow_1(),
                 )
-                .child(
-                    div()
-                        .id("side-tags-mode")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(theme::R_BADGE))
-                        .cursor_pointer()
-                        .bg(theme::raised())
-                        .hover(|s| s.bg(theme::raised_hover()))
-                        .text_size(px(10.0))
-                        .text_color(theme::text_dim())
-                        .child(mode_label)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_tag_mode(cx))),
-                )
-                .when(!self.tag_filter.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .id("side-tags-clear")
-                            .p_0p5()
-                            .rounded(px(theme::R_BADGE))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::raised_hover()))
-                            .tooltip(crate::ui::tip(t("tags.clear-filter")))
-                            .child(icon(Icon::Close, 12.0, theme::text_dim()))
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_tag_filter(cx))),
-                    )
-                })
-                .child(
-                    div()
-                        .id("side-tags-add")
-                        .p_0p5()
-                        .rounded(px(theme::R_BADGE))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::raised_hover()))
-                        .tooltip(crate::ui::tip(t("tags.create")))
-                        .child(icon(Icon::Plus, 12.0, theme::text_dim()))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_create_tag_dialog(window, cx))),
-                )
-                .into_any_element(),
-        );
-        for (k, tag) in self.lib.tags.iter().enumerate() {
-            let tag_id = tag.id;
-            let active = self.tag_filter.contains(&tag_id);
-            let n = tag_counts.get(&tag_id).copied().unwrap_or(0);
-            rows.push(
-                div()
-                    .id(("side-tag", k))
-                    .group("side-tag")
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(28.0))
-                    .mb(px(2.0))
-                    .pl_3()
-                    .pr_2()
-                    .mx_2()
-                    .rounded(px(theme::RADIUS))
-                    .text_sm()
-                    .cursor_pointer()
-                    .border_1()
-                    .when(active, |d| {
-                        d.bg(theme::raised_active()).border_color(theme::glass_edge()).text_color(theme::text())
-                    })
-                    .when(!active, |d| {
-                        d.border_color(gpui::rgba(0x00000000))
-                            .text_color(theme::text_dim())
-                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
-                    })
-                    .child(div().flex_grow_1().min_w_0().truncate().child(format!("#{}", tag.name)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme::text_faint())
-                            .group_hover("side-tag", |s| s.opacity(0.0))
-                            .child(thousands(n)),
-                    )
-                    .child(
-                        div()
-                            .id(("side-tag-more", k))
-                            .absolute()
-                            .right(px(6.0))
-                            .p_0p5()
-                            .rounded(px(theme::R_BADGE))
-                            .opacity(0.0)
-                            .group_hover("side-tag", |s| s.opacity(1.0))
-                            .hover(|s| s.bg(theme::raised_hover()))
-                            .child(icon(Icon::More, 12.0, theme::text_dim()))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.tag_menu = Some((tag_id, ev.position()));
-                                cx.notify();
-                            })),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.tag_menu = Some((tag_id, ev.position));
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tag_filter(tag_id, cx)))
-                    .into_any_element(),
-            );
+                .children(self.scrollbar(cx))
+                .children(self.month_label(cx))
+                .child(self.resizes_tiles(cx))
+                .into_any_element()
         }
-
-        // Saved queries section (below Tags, outside side_rows keyboard navigation).
-        rows.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .pl_4()
-                .pr_3()
-                .pt(px(20.0))
-                .pb(px(8.0))
-                .child(
-                    div()
-                        .flex_grow_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_faint())
-                        .child(t("side.saved-queries")),
-                )
-                .child(
-                    div()
-                        .id("side-saved-add")
-                        .p_0p5()
-                        .rounded(px(theme::R_BADGE))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::raised_hover()))
-                        .tooltip(crate::ui::tip(t("saved_query.create")))
-                        .child(icon(Icon::Plus, 12.0, theme::text_dim()))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_save_query_dialog(window, cx))),
-                )
-                .into_any_element(),
-        );
-        for (k, q) in self.lib.saved_queries.iter().enumerate() {
-            let qid = q.id;
-            rows.push(
-                div()
-                    .id(("side-saved", k))
-                    .group("side-saved")
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(28.0))
-                    .mb(px(2.0))
-                    .pl_3()
-                    .pr_2()
-                    .mx_2()
-                    .rounded(px(theme::RADIUS))
-                    .text_sm()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(gpui::rgba(0x00000000))
-                    .text_color(theme::text_dim())
-                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
-                    .child(icon(Icon::Search, 12.0, theme::text_faint()))
-                    .child(div().flex_grow_1().min_w_0().truncate().child(q.name.clone()))
-                    .child(
-                        div()
-                            .id(("side-saved-more", k))
-                            .absolute()
-                            .right(px(6.0))
-                            .p_0p5()
-                            .rounded(px(theme::R_BADGE))
-                            .opacity(0.0)
-                            .group_hover("side-saved", |s| s.opacity(1.0))
-                            .hover(|s| s.bg(theme::raised_hover()))
-                            .child(icon(Icon::More, 12.0, theme::text_dim()))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.saved_query_menu = Some((qid, ev.position()));
-                                cx.notify();
-                            })),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.saved_query_menu = Some((qid, ev.position));
-                            cx.notify();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.apply_saved_query(qid, cx)))
-                    .into_any_element(),
-            );
-        }
-
-        if !self.lib.excluded.is_empty() {
-            rows.push(section(t("side.hidden")).into_any_element());
-            for (k, x) in self.lib.excluded.iter().enumerate() {
-                let path = x.clone();
-                let name = grid::folder_title(x, &self.lib.sources);
-                rows.push(
-                    div()
-                        .id(("side-hidden", k))
-                        .group("side-hidden")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .h(px(28.0))
-                        .pl_2()
-                        .pr_2()
-                        .mx_2()
-                        .rounded(px(theme::RADIUS))
-                        .text_xs()
-                        .text_color(theme::text_faint())
-                        .child(icon(Icon::Folder, 14.0, theme::text_faint()))
-                        .child(named(Some("side-hidden"), name, self.folder_alias(x)).flex_grow_1().line_through())
-                        .child(
-                            crate::ui::identified(("side-show", k))
-                                .flex_none()
-                                .px_2()
-                                .rounded(px(theme::R_BADGE))
-                                .text_color(theme::text_dim())
-                                .opacity(0.0)
-                                .group_hover("side-hidden", |s| s.opacity(1.0))
-                                .hover(|s| s.bg(theme::raised_hover()).text_color(theme::text()))
-                                .child(t("side.show"))
-                                .on_click(cx.listener(move |this, _, _, cx| this.set_hidden(path.clone(), false, cx))),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-
-        // The row the keys moved to stays in view.
-        if let Some(k) = cursor_row
-            && std::mem::take(&mut self.side_cursor_moved)
-        {
-            self.sidebar_scroll.scroll_to_item(k);
-        }
-
-        glass(theme::R_PANEL)
-            .w(px(self.sidebar_shown))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(glass_sheen(theme::R_PANEL))
-            .child(div().h(px(4.0)).flex_none())
-            .child(
-                div()
-                    .relative()
-                    .flex_grow_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("sidebar-scroll")
-                            .flex_grow_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.sidebar_scroll)
-                            .pr(px(8.0))
-                            .pb_2()
-                            .children(rows),
-                    )
-                    .child(
-                        self.scroll_scrollbar(Bar::Sidebar, &self.sidebar_scroll, cx)
-                            .top(px(2.0))
-                            .bottom(px(4.0))
-                            .right(px(2.0)),
-                    ),
-            )
-            .child(
-                div()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(theme::line())
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(
-                        // It gives up its width first in a narrow sidebar (its
-                        // label shortens), so the buttons after it stay inside.
-                        button("side-add")
-                            .flex_grow_1()
-                            .flex_shrink_1()
-                            .min_w_0()
-                            .justify_start()
-                            .child(icon(Icon::Plus, 16.0, theme::text_dim()))
-                            .child(div().min_w_0().truncate().child(t("side.add")))
-                            .on_click(cx.listener(|this, _, _, cx| this.add_folders(cx))),
-                    )
-                    .child(
-                        // rosier's own icon in a gear: what opens is about
-                        // rosier too.
-                        button("side-settings")
-                            // Not while the settings are open: a tooltip already up
-                            // when the button was clicked would stay over them
-                            // until something repaints, as gpui checks a tooltip
-                            // only when it paints the window.
-                            .when(self.settings_window.is_none(), |b| b.tooltip(crate::ui::tip(t("settings.title"))))
-                            .flex_none()
-                            .w(px(theme::CONTROL_H))
-                            .px_0()
-                            .child(
-                                div()
-                                    .relative()
-                                    .size(px(26.0))
-                                    .flex_none()
-                                    .child(icon(Icon::Gear, 26.0, theme::text_dim()))
-                                    .children(
-                                        crate::ui::app_icon(32)
-                                            .map(|i| gpui::img(i).absolute().top(px(5.0)).left(px(5.0)).size(px(16.0))),
-                                    ),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
-                    ),
-            )
-            .into_any_element()
     }
 
-    /// The bottom bar. The sidebar toggle and where we are sit on the left,
-    /// and the sort order and tile size on the right.
-    fn render_status(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Where we are, as a quiet breadcrumb: source / folder / subfolder.
-        // A folder above the one shown opens on a click.
+    /// Hears Ctrl + wheel and a pinch over the tiles, which resize them. In the
+    /// capture phase, so the list does not scroll at the same time.
+    fn resizes_tiles(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let zoom_view = cx.entity().downgrade();
+        gpui::canvas(
+            // Hears nothing under a dialog or a menu, which lie over it.
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |bounds, hitbox: gpui::Hitbox, window, _| {
+                // Around the tile under the pointer: it stays put.
+                let resize = move |factor: f32, at: gpui::Point<gpui::Pixels>, app: &mut gpui::App| {
+                    let _ = zoom_view.update(app, |this, cx| {
+                        this.resize_tiles(
+                            factor,
+                            f32::from(at.x - bounds.origin.x) - theme::GRID_PAD,
+                            f32::from(at.y - bounds.origin.y),
+                        );
+                        cx.notify();
+                    });
+                    app.stop_propagation();
+                };
+                let resize_by_pinch = resize.clone();
+                let pinched = hitbox.clone();
+                window.on_mouse_event(move |ev: &gpui::PinchEvent, phase, window, app| {
+                    if phase == gpui::DispatchPhase::Capture && pinched.should_handle_scroll(window) {
+                        resize_by_pinch(crate::ui_split::pinch_factor(ev.delta), ev.position, app);
+                    }
+                });
+                window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, app| {
+                    if phase != gpui::DispatchPhase::Capture
+                        || !crate::keys::shortcut(&ev.modifiers)
+                        || !hitbox.should_handle_scroll(window)
+                    {
+                        return;
+                    }
+                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                    if dy != 0.0 {
+                        resize(if dy > 0.0 { 1.08 } else { 1.0 / 1.08 }, ev.position, app);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// With picture in picture open, the files clicked here go to one of its panes.
+    /// This picks which.
+    fn pip_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        self.pip.is_some().then(|| {
+            banner(Icon::Pip, t("grid.pip_banner").into()).border_b_1().border_color(theme::line()).child(
+                segmented().children((0..self.panes.len()).map(|k| {
+                    segment(("pip-target", k), self.focused == k)
+                        .h(px(22.0))
+                        .child((k + 1).to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| this.aim_pip(k, cx)))
+                })),
+            )
+        })
+    }
+
+    /// Says that the file clicked next goes to a pane, and offers the way back.
+    fn pick_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        self.picking_for.map(|ix| {
+            banner(Icon::Split4, tf("grid.pick_banner", &[("n", (ix + 1).to_string())])).child(
+                button("pick-cancel")
+                    .child(t("grid.pick_cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.go_split(cx))),
+            )
+        })
+    }
+
+    /// Where we are, as a quiet breadcrumb: source / folder / subfolder.
+    /// A folder above the one shown opens on a click.
+    fn status_crumbs(&self, cx: &mut Context<Self>) -> gpui::Div {
         let crumbs: Vec<(String, Option<std::path::PathBuf>)> = match &self.scope {
             Scope::All => vec![(t("side.all").into(), None)],
             Scope::Favorites => vec![(t("side.favorites").into(), None)],
@@ -1165,24 +311,18 @@ impl Rosier {
                     .child(c),
             );
         }
-        let meta = self.status_meta();
-        let toggle = button("sidebar-toggle")
-            .tooltip(crate::ui::tip(t("help.sidebar")))
-            .h(px(24.0))
-            .px_2()
-            .child(icon(Icon::Sidebar, 16.0, if self.sidebar_visible { theme::text_faint() } else { theme::text() }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_visible = !this.sidebar_visible;
-                cx.notify();
-            }));
+        title
+    }
+
+    /// The sort orders. The one in use shows which way, ↓ descending, ↑ ascending.
+    fn sort_control(&self, cx: &mut Context<Self>) -> gpui::Div {
         let sorts = [
             (SortBy::Name, t(own_order(&self.scope))),
             (SortBy::Taken, t("tool.sort.taken")),
             (SortBy::Date, t("tool.sort.date")),
             (SortBy::Size, t("tool.sort.size")),
         ];
-        // The button sorting now shows which way: ↓ descending, ↑ ascending.
-        let sort_ctl = segmented().children(sorts.into_iter().map(|(s, label)| {
+        segmented().children(sorts.into_iter().map(|(s, label)| {
             let arrow = match self.sort_dir.filter(|_| self.sort == s) {
                 Some(crate::library::Dir::Desc) => " ↓",
                 Some(crate::library::Dir::Asc) => " ↑",
@@ -1196,9 +336,12 @@ impl Rosier {
                     this.recompute_shown();
                     cx.notify();
                 }))
-        }));
-        // In a folder: its own files only, or its subfolders' files too.
-        let subfolders_ctl = matches!(self.scope, Scope::Folder(_)).then(|| {
+        }))
+    }
+
+    /// In a folder, whether its own files show alone or with its subfolders'.
+    fn subfolders_control(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        matches!(self.scope, Scope::Folder(_)).then(|| {
             segmented().children(
                 [
                     (Subfolders::Excluded, Icon::Folder, "tool.subfolders.off"),
@@ -1221,9 +364,12 @@ impl Rosier {
                         }))
                 }),
             )
-        });
-        // Square tiles or pictures in shape, packed into rows.
-        let layout_ctl = segmented().children(
+        })
+    }
+
+    /// Square tiles, or pictures in shape packed into rows.
+    fn layout_control(&self, cx: &mut Context<Self>) -> gpui::Div {
+        segmented().children(
             [(false, Icon::Grid, "tool.layout.square"), (true, Icon::Justified, "tool.layout.justified")]
                 .into_iter()
                 .map(|(justified, ic, tip)| {
@@ -1239,9 +385,13 @@ impl Rosier {
                             }
                         }))
                 }),
-        );
+        )
+    }
+
+    /// The slider of the tiles' size.
+    fn tile_size_control(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let range = theme::TILE_MAX - theme::TILE_MIN;
-        let size_ctl = div()
+        div()
             .flex()
             .flex_row()
             .flex_none()
@@ -1261,7 +411,13 @@ impl Rosier {
                     this.rows_dirty = true;
                 },
             )))
-            .child(icon(Icon::TilesLarge, 16.0, theme::text_faint()));
+            .child(icon(Icon::TilesLarge, 16.0, theme::text_faint()))
+    }
+
+    /// The bottom bar. The sidebar toggle and where we are sit on the left,
+    /// and the sort order and tile size on the right.
+    fn render_status(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let meta = self.status_meta();
         let active_filters = self.filter.active_chips().len();
         let filter_btn = button("filter-open-btn")
             .h(px(24.0))
@@ -1322,6 +478,15 @@ impl Rosier {
             .tooltip(crate::ui::tip(t("tip.inspector")))
             .child(icon(Icon::Info, 15.0, if self.inspector_visible { theme::accent() } else { theme::text_faint() }))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)));
+        let toggle = button("sidebar-toggle")
+            .tooltip(crate::ui::tip(t("help.sidebar")))
+            .h(px(24.0))
+            .px_2()
+            .child(icon(Icon::Sidebar, 16.0, if self.sidebar_visible { theme::text_faint() } else { theme::text() }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }));
         div()
             .h(px(theme::STATUS_H + 4.0))
             .flex_none()
@@ -1337,16 +502,16 @@ impl Rosier {
             .text_xs()
             .text_color(theme::text_dim())
             .child(toggle)
-            .child(title)
+            .child(self.status_crumbs(cx))
             // A long file name gives way (cut with "…"), not the controls.
             .child(div().flex_shrink_1().min_w_0().truncate().text_color(theme::text_faint()).child(meta.join(" · ")))
             .child(div().flex_grow_1())
             // Left of the sort buttons, so those and the slider keep their
             // places.
-            .children(subfolders_ctl)
-            .child(layout_ctl)
-            .child(sort_ctl)
-            .child(size_ctl)
+            .children(self.subfolders_control(cx))
+            .child(self.layout_control(cx))
+            .child(self.sort_control(cx))
+            .child(self.tile_size_control(cx))
             .child(filter_btn)
             .child(prompts_btn)
             .child(models_btn)
@@ -1522,10 +687,10 @@ impl Rosier {
         if self.indexing && self.loaded {
             meta.push(t("status.scanning").into());
         }
-        if let Some(n) = self.reading_prompts.filter(|&n| n > 0) {
+        if let Some(n) = self.reading.prompts.filter(|&n| n > 0) {
             meta.push(tf("status.prompts", &[("n", crate::i18n::thousands(n))]));
         }
-        if let Some(n) = self.reading_sizes.filter(|_| self.orientation != crate::library::Orientation::All) {
+        if let Some(n) = self.reading.sizes.filter(|_| self.orientation != crate::library::Orientation::All) {
             meta.push(tf("status.shapes", &[("n", crate::i18n::thousands(n))]));
         }
         if self.thumbs.pending > 0 {
@@ -1579,14 +744,136 @@ impl Rosier {
         let file: std::rc::Rc<Path> = entry.path.as_path().into();
         let side = self.cell_w - theme::TILE_GAP;
         let (tile_w, px_size) = self.tile_size_of(i);
-        // A video that plays shows in place of its still.
+        // Heart and eye: always shown on a favorite and on a hidden file, else on
+        // hover, with the name and size.
+        let (is_fav, is_hidden) = (self.lib.is_favorite(i), self.lib.is_hidden(i));
+        let badge = self.tile_mark(i, &file, tile_w, cx);
+        let is_multi = self.selected_set.contains(&i);
+        let any_multi = !self.selected_set.is_empty();
+        let select_top = if badge.is_some() { px(32.0) } else { px(8.0) };
+        let view = cx.entity();
+        let always = [
+            is_hidden.then(|| hide_button(i, &file, true, &view)),
+            is_fav.then(|| heart(i, &file, true, &view)),
+            any_multi.then(|| select_box(i, &file, select_top, is_multi, true, &view)),
+        ];
+        let over = crate::ui::under_pointer({
+            let (file, view) = (file.clone(), view);
+            let named = !self.settings.hide_file_names;
+            let (size, of_continue) = (entry.size, self.scope == Scope::Continue);
+            move || {
+                let all = div().size_full().relative();
+                all.children((!is_hidden).then(|| hide_button(i, &file, false, &view)))
+                    .children((!is_fav).then(|| heart(i, &file, false, &view)))
+                    .children((!any_multi).then(|| select_box(i, &file, select_top, false, false, &view)))
+                    .children(of_continue.then(|| drop_button(i, &file, &view)))
+                    .child(name_and_size(&file, named, size))
+                    .into_any_element()
+            }
+        });
+        // A hidden file shows dimmed while it is still in the grid.
+        let veil = is_hidden.then(|| div().absolute().top_0().left_0().size_full().bg(gpui::rgba(0x000000a0)));
+        let nsfw_badge = self.lib.is_nsfw(i).then(|| {
+            div()
+                .absolute()
+                .bottom(px(8.0))
+                .left_2()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(theme::R_BADGE))
+                .bg(theme::scrim())
+                .text_size(px(10.0))
+                .line_height(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::danger())
+                .child("NSFW")
+        });
+        let selected = self.selected == Some(i) || is_multi;
+        div()
+            .drawn_as(|| format!("tile-{i}"))
+            .id(("tile", i))
+            .group("tile")
+            .relative()
+            .flex_none()
+            .w(px(tile_w))
+            .h(px(side))
+            .mr(px(theme::TILE_GAP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(px(theme::R_TILE))
+            .bg(theme::raised())
+            .cursor_pointer()
+            .child(self.tile_picture(i, tile_w, side))
+            .children(veil)
+            .children(badge)
+            .children(self.tile_progress(i, tile_w))
+            .children(nsfw_badge)
+            .children(self.tile_stars(i))
+            .children(always.into_iter().flatten())
+            .child(over)
+            .children(selected.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(px(theme::R_TILE))
+                    .border_3()
+                    .border_color(if is_multi { theme::accent() } else { theme::media_accent() })
+                    .child(div().size_full().border_1().border_color(gpui::rgba(0x00000080)))
+            }))
+            // A video plays and a book flips through its pages under the
+            // resting pointer.
+            .when(matches!(entry.kind, Kind::Video | Kind::Book), |d| {
+                d.hover_listener_mode(HoverListenerMode::InputModalityIndependent).on_hover(cx.listener(
+                    move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hover_tile(Some(i), px_size, cx);
+                        } else if this.tile_hovered == Some(i) {
+                            this.hover_tile(None, (0, 0), cx);
+                        }
+                    },
+                ))
+            })
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.press_picture(i, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(i) = this.lib.find(&file) else { return };
+                let mods = ev.modifiers();
+                if crate::keys::shortcut(&mods) {
+                    this.toggle_select_tile(i, cx);
+                    return;
+                }
+                if mods.shift {
+                    this.range_select_tile(i, cx);
+                    return;
+                }
+                let was_selected = this.selected == Some(i);
+                this.selected_set.clear();
+                this.selection_anchor = Some(i);
+                this.selected = Some(i);
+                this.side_cursor = None;
+                if this.inspector_visible && (ev.click_count() < 2 || !was_selected) {
+                    this.read_browse_info(cx);
+                } else {
+                    this.open(i, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// What tile `i` shows, which is its thumbnail, or the video or book that moves in
+    /// its place.
+    fn tile_picture(&self, i: usize, tile_w: f32, side: f32) -> AnyElement {
+        let entry = &self.lib.entries[i];
         let playing = self.tile_frame(i);
-        let thumb = match playing.or(self.thumbs.get(i)) {
+        match playing.or(self.thumbs.get(i)) {
             Some(image) => {
                 // Cover: the shorter side fills the tile and the tile clips
                 // the rest. Sized by hand; object_fit did not constrain.
-                let sz = image.size(0);
-                let (w, h) = (i32::from(sz.width).max(1) as f32, i32::from(sz.height).max(1) as f32);
+                let (w, h) = crate::render_images::size_of(image);
                 // 2 px over on every side: the GPU samples the outermost
                 // texels of a scaled sprite together with its neighbor in
                 // the texture atlas, which showed as a line of another
@@ -1613,36 +900,19 @@ impl Rosier {
                 div().text_xs().text_color(theme::text_faint()).child(t("grid.unreadable")).into_any_element()
             }
             None => div().into_any_element(),
-        };
-        let name = self.file_name(entry);
-        let info = div()
-            .absolute()
-            .bottom_0()
-            .left_0()
-            .w_full()
-            .px_2()
-            .py_2()
-            // As dark behind the size alone as behind both lines.
-            .when(name.is_none(), |d| d.pt(px(24.0)))
-            .bg(gpui::linear_gradient(
-                0.0,
-                gpui::linear_color_stop(gpui::rgba(0x000000d0), 0.0),
-                gpui::linear_color_stop(gpui::rgba(0x00000000), 1.0),
-            ))
-            .text_xs()
-            .text_color(gpui::white())
-            .opacity(0.0)
-            .group_hover("tile", |s| s.opacity(1.0))
-            .children(name.map(|name| div().truncate().child(name)))
-            .child(div().text_color(gpui::rgba(0xffffffb0)).child(human_size(entry.size)));
-        // Videos show their length and books their page count once known;
-        // how far a video was watched runs along the bottom edge.
-        let badge = match entry.kind {
+        }
+    }
+
+    /// The mark at the corner of tile `i`. A video shows its length and a book its page
+    /// count, once known.
+    fn tile_mark(&self, i: usize, file: &std::rc::Rc<Path>, tile_w: f32, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let entry = &self.lib.entries[i];
+        match entry.kind {
             // A check after it when it was watched to its end.
             Kind::Video => {
                 Some(tile_badge(Icon::Play, 10.0, self.lib.duration(i).map(clock)).children(self.finished_check(
                     i,
-                    &file,
+                    file,
                     "tip.watched",
                     cx,
                 )))
@@ -1659,7 +929,7 @@ impl Rosier {
                 .when(self.lib.bookmarks.contains_key(&entry.path), |d| {
                     d.child(icon(Icon::Ribbon, 12.0, theme::media_accent()).w(px(7.5)).h(px(12.0)))
                 })
-                .children(self.finished_check(i, &file, "tip.finished", cx)),
+                .children(self.finished_check(i, file, "tip.finished", cx)),
             ),
             // How many photos of a burst the tile stands for, or that it is
             // also for a photo's RAW file.
@@ -1671,8 +941,12 @@ impl Rosier {
                     tile_badge(Icon::Image, 12.0, Some(label.into()))
                 }),
             },
-        };
-        let progress = self.lib.progress(i).map(|f| {
+        }
+    }
+
+    /// How far the video or book of tile `i` was watched or read, along the bottom.
+    fn tile_progress(&self, i: usize, tile_w: f32) -> Option<gpui::Div> {
+        self.lib.progress(i).map(|f| {
             div()
                 .absolute()
                 .bottom_0()
@@ -1681,98 +955,13 @@ impl Rosier {
                 .h(px(3.0))
                 .bg(gpui::rgba(0xffffff40))
                 .child(div().h_full().w(px(tile_w * f)).bg(theme::media_accent()))
-        });
-        // Heart: always shown for favorites, on hover otherwise; click toggles.
-        let is_fav = self.lib.is_favorite(i);
-        let fav = div()
-            .id(("tile-fav", i))
-            .floats_as(|| format!("tile-fav-{i}"))
-            .absolute()
-            .top_2()
-            .right_2()
-            .p_1()
-            .rounded_full()
-            .bg(theme::scrim_light())
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::scrim()))
-            .when(!is_fav, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
-            .child(icon(
-                if is_fav { Icon::HeartFill } else { Icon::Heart },
-                14.0,
-                if is_fav { theme::media_accent_hover() } else { gpui::rgba(0xffffffe0) },
-            ))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener({
-                let file = file.clone();
-                move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    let Some(i) = this.lib.find(&file) else { return };
-                    // The heart's tile becomes the selected one, so the keys
-                    // pressed next (Ctrl+5) act on it too.
-                    this.select(i);
-                    this.toggle_favorite(i, cx);
-                }
-            }));
-        // Eye, left of the heart: on hover, or always (crossed out) on a
-        // hidden file; click hides the file from the library or shows it
-        // again. The tile stays until the grid changes list.
-        let is_hidden = self.lib.is_hidden(i);
-        let hide = div()
-            .id(("tile-hide", i))
-            .floats_as(|| format!("tile-hide-{i}"))
-            .absolute()
-            .top_2()
-            .right(px(36.0))
-            .p_1()
-            .rounded_full()
-            .bg(theme::scrim_light())
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::scrim()))
-            .when(!is_hidden, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
-            .child(icon(if is_hidden { Icon::EyeOff } else { Icon::Eye }, 14.0, gpui::rgba(0xffffffe0)))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener({
-                let file = file.clone();
-                move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(i) = this.lib.find(&file) {
-                        this.toggle_tile_hidden(i, cx);
-                    }
-                }
-            }));
-        // ×, left of the eye, in Continue watching only, on hover. A click
-        // takes the file off the list.
-        let drop = (self.scope == Scope::Continue).then(|| {
-            div()
-                .id(("tile-drop", i))
-                .absolute()
-                .top_2()
-                .right(px(64.0))
-                .p_1()
-                .rounded_full()
-                .bg(theme::scrim_light())
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::scrim()))
-                .opacity(0.0)
-                .group_hover("tile", |s| s.opacity(1.0))
-                .tooltip(crate::ui::tip(t("tip.drop-continue")))
-                .child(icon(Icon::Close, 14.0, gpui::rgba(0xffffffe0)))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener({
-                    let file = file.clone();
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(i) = this.lib.find(&file) {
-                            this.drop_from_continue(i, cx);
-                        }
-                    }
-                }))
-        });
-        // A hidden file shows dimmed while it is still in the grid.
-        let veil = is_hidden.then(|| div().absolute().top_0().left_0().size_full().bg(gpui::rgba(0x000000a0)));
-        // Stars, bottom right, for rated files.
+        })
+    }
+
+    /// The stars of a rated file, at the bottom right of tile `i`.
+    fn tile_stars(&self, i: usize) -> Option<gpui::Div> {
         let stars = self.lib.rating(i);
-        let rating = (stars > 0).then(|| {
+        (stars > 0).then(|| {
             div()
                 .absolute()
                 .bottom(px(8.0))
@@ -1785,127 +974,7 @@ impl Rosier {
                 .rounded(px(theme::R_BADGE))
                 .bg(theme::scrim_light())
                 .children((0..stars).map(|_| icon(Icon::StarFill, 10.0, theme::star())))
-        });
-        // A small badge at bottom-left for NSFW items.
-        let nsfw_badge = self.lib.is_nsfw(i).then(|| {
-            div()
-                .absolute()
-                .bottom(px(8.0))
-                .left_2()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(theme::R_BADGE))
-                .bg(theme::scrim())
-                .text_size(px(10.0))
-                .line_height(px(12.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::danger())
-                .child("NSFW")
-        });
-        let is_multi = self.selected_set.contains(&i);
-        let any_multi = !self.selected_set.is_empty();
-        let select_top = if badge.is_some() { px(32.0) } else { px(8.0) };
-        let select_box = div()
-            .id(("tile-select", i))
-            .absolute()
-            .top(select_top)
-            .left_2()
-            .size(px(18.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::R_BADGE))
-            .border_1()
-            .border_color(if is_multi { theme::accent() } else { gpui::rgba(0xffffffc0) })
-            .bg(if is_multi { theme::accent() } else { theme::scrim_light() })
-            .cursor_pointer()
-            .when(!any_multi, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
-            .when(is_multi, |d| d.child(icon(Icon::Check, 12.0, gpui::white())))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener({
-                let file = file.clone();
-                move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(i) = this.lib.find(&file) {
-                        this.toggle_select_tile(i, cx);
-                    }
-                }
-            }));
-        let selected = self.selected == Some(i) || is_multi;
-        div()
-            .id(("tile", i))
-            .group("tile")
-            .relative()
-            .flex_none()
-            .w(px(tile_w))
-            .h(px(side))
-            .mr(px(theme::TILE_GAP))
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .rounded(px(theme::R_TILE))
-            .bg(theme::raised())
-            .cursor_pointer()
-            .child(thumb)
-            .children(veil)
-            .children(badge)
-            .child(select_box)
-            .children(progress)
-            .children(nsfw_badge)
-            .children(rating)
-            .child(hide)
-            .child(fav)
-            .children(drop)
-            .child(info)
-            .children(selected.then(|| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .rounded(px(theme::R_TILE))
-                    .border_3()
-                    .border_color(if is_multi { theme::accent() } else { theme::media_accent() })
-                    .child(div().size_full().border_1().border_color(gpui::rgba(0x00000080)))
-            }))
-            // A video plays and a book flips through its pages under the
-            // resting pointer.
-            .when(matches!(entry.kind, Kind::Video | Kind::Book), |d| {
-                d.hover_listener_mode(HoverListenerMode::InputModalityIndependent).on_hover(cx.listener(
-                    move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.hover_tile(Some(i), px_size, cx);
-                        } else if this.tile_hovered == Some(i) {
-                            this.hover_tile(None, (0, 0), cx);
-                        }
-                    },
-                ))
-            })
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                let Some(i) = this.lib.find(&file) else { return };
-                let mods = ev.modifiers();
-                if crate::keys::shortcut(&mods) {
-                    this.toggle_select_tile(i, cx);
-                    return;
-                }
-                if mods.shift {
-                    this.range_select_tile(i, cx);
-                    return;
-                }
-                let was_selected = this.selected == Some(i);
-                this.selected_set.clear();
-                this.selection_anchor = Some(i);
-                this.selected = Some(i);
-                this.side_cursor = None;
-                if this.inspector_visible && (ev.click_count() < 2 || !was_selected) {
-                    this.read_browse_info(cx);
-                } else {
-                    this.open(i, cx);
-                }
-                cx.notify();
-            }))
-            .into_any_element()
+        })
     }
 
     /// Active filter chips strip shown above the grid when any detailed filter
@@ -2067,6 +1136,135 @@ impl Rosier {
     }
 }
 
+/// A round button at the top of the tile of `file`. Unless it `stays`, it shows
+/// while the pointer is on the tile.
+fn tile_button(id: (&'static str, usize), right: gpui::Pixels, stays: bool, mark: gpui::Svg) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_2()
+        .right(right)
+        .p_1()
+        .rounded_full()
+        .bg(theme::scrim_light())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::scrim()))
+        .when(!stays, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
+        .child(mark)
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// Does `what` to the file of a tile when its button is clicked.
+fn on_file(
+    file: &std::rc::Rc<Path>,
+    view: &gpui::Entity<Rosier>,
+    what: fn(&mut Rosier, usize, &mut Context<Rosier>),
+) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    let (file, view) = (file.clone(), view.downgrade());
+    move |_, _, cx| {
+        cx.stop_propagation();
+        let _ = view.update(cx, |this, cx| {
+            if let Some(i) = this.lib.find(&file) {
+                what(this, i, cx);
+            }
+        });
+    }
+}
+
+/// The selection checkbox at the top left of tile `i`. Unless it `stays`, it
+/// shows while the pointer is on the tile.
+fn select_box(
+    i: usize,
+    file: &std::rc::Rc<Path>,
+    top: gpui::Pixels,
+    is_multi: bool,
+    stays: bool,
+    view: &gpui::Entity<Rosier>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(("tile-select", i))
+        .absolute()
+        .top(top)
+        .left_2()
+        .size(px(18.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::R_BADGE))
+        .border_1()
+        .border_color(if is_multi { theme::accent() } else { gpui::rgba(0xffffffc0) })
+        .bg(if is_multi { theme::accent() } else { theme::scrim_light() })
+        .cursor_pointer()
+        .when(!stays, |d| d.opacity(0.0).group_hover("tile", |s| s.opacity(1.0)))
+        .when(is_multi, |d| d.child(icon(Icon::Check, 12.0, gpui::white())))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_file(file, view, Rosier::toggle_select_tile))
+}
+
+/// The heart of tile `i`. A click makes its file a favorite, or no longer.
+fn heart(i: usize, file: &std::rc::Rc<Path>, is_fav: bool, view: &gpui::Entity<Rosier>) -> gpui::Stateful<Div> {
+    let mark = icon(
+        if is_fav { Icon::HeartFill } else { Icon::Heart },
+        14.0,
+        if is_fav { theme::media_accent_hover() } else { gpui::rgba(0xffffffe0) },
+    );
+    tile_button(("tile-fav", i), px(8.0), is_fav, mark).floats_as(|| format!("tile-fav-{i}")).on_click(on_file(
+        file,
+        view,
+        |this, i, cx| {
+            // The heart's tile becomes the selected one, so the keys pressed
+            // next (Ctrl+5) act on it too.
+            this.select(i);
+            this.toggle_favorite(i, cx);
+        },
+    ))
+}
+
+/// The eye left of the heart, crossed out on a hidden file. A click hides the
+/// file from the library or shows it again. The tile stays until the grid
+/// changes list.
+fn hide_button(i: usize, file: &std::rc::Rc<Path>, hidden: bool, view: &gpui::Entity<Rosier>) -> gpui::Stateful<Div> {
+    let mark = icon(if hidden { Icon::EyeOff } else { Icon::Eye }, 14.0, gpui::rgba(0xffffffe0));
+    tile_button(("tile-hide", i), px(36.0), hidden, mark).floats_as(|| format!("tile-hide-{i}")).on_click(on_file(
+        file,
+        view,
+        |this, i, cx| this.toggle_tile_hidden(i, cx),
+    ))
+}
+
+/// The × left of the eye, in Continue watching only. A click takes the file off
+/// the list.
+fn drop_button(i: usize, file: &std::rc::Rc<Path>, view: &gpui::Entity<Rosier>) -> gpui::Stateful<Div> {
+    tile_button(("tile-drop", i), px(64.0), false, icon(Icon::Close, 14.0, gpui::rgba(0xffffffe0)))
+        .tooltip(crate::ui::tip(t("tip.drop-continue")))
+        .on_click(on_file(file, view, |this, i, cx| this.drop_from_continue(i, cx)))
+}
+
+/// The name of a tile's file, unless names are hidden, over its size.
+fn name_and_size(file: &Path, named: bool, size: u64) -> Div {
+    let name = file.file_name().filter(|_| named).map(|name| name.to_string_lossy().into_owned());
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .w_full()
+        .px_2()
+        .py_2()
+        // As dark behind the size alone as behind both lines.
+        .when(name.is_none(), |d| d.pt(px(24.0)))
+        .bg(gpui::linear_gradient(
+            0.0,
+            gpui::linear_color_stop(gpui::rgba(0x000000d0), 0.0),
+            gpui::linear_color_stop(gpui::rgba(0x00000000), 1.0),
+        ))
+        .text_xs()
+        .text_color(gpui::white())
+        .opacity(0.0)
+        .group_hover("tile", |s| s.opacity(1.0))
+        .children(name.map(|name| div().truncate().child(name)))
+        .child(div().text_color(gpui::rgba(0xffffffb0)).child(human_size(size)))
+}
+
 /// How wide a tile is that has room for the whole RAW + JPEG badge.
 const RAW_BADGE_ROOM: f32 = 180.0;
 
@@ -2121,18 +1319,6 @@ impl crate::library::SourceIssue {
     }
 }
 
-/// The folder menu's row that opens the folder, named for the system's file
-/// manager.
-fn open_in_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "folder.open_finder"
-    } else if cfg!(windows) {
-        "folder.open_explorer"
-    } else {
-        "folder.open_files"
-    }
-}
-
 #[cfg(test)]
 mod own_order_tests {
     use super::*;
@@ -2166,4 +1352,21 @@ mod tile_scale_tests {
         let cover = tile_scale(100.0, 200.0, 400.0, 400.0, false);
         assert!(400.0 * cover >= 204.0, "covers the height, 2 px over");
     }
+}
+
+/// The strip over the grid that says what a click there does now, for the caller
+/// to add the way out to.
+fn banner(mark: Icon, says: String) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px(px(theme::GRID_PAD))
+        .h(px(40.0))
+        .flex_none()
+        .bg(theme::accent_soft())
+        .text_sm()
+        .child(icon(mark, 16.0, theme::accent()))
+        .child(div().flex_grow_1().child(says))
 }

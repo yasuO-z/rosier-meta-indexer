@@ -236,7 +236,7 @@ fn a_slideshow_counts_from_the_return_to_the_viewer(cx: &mut TestAppContext) {
     let was = h.read(|r| r.panes[0].current());
     h.keys("space escape");
     h.update(|r, _| r.panes[0].shown_at = Instant::now() - Duration::from_secs(60));
-    h.keys("escape");
+    h.keys("enter");
     assert!(h.read(|r| r.screen == Screen::Split && r.panes[0].slideshow));
     h.update(|r, cx| r.tick(cx));
     assert_eq!(h.read(|r| r.panes[0].current()), was);
@@ -1133,7 +1133,7 @@ fn in_order_the_slideshow_stops_after_the_last_picture(cx: &mut TestAppContext) 
     // starting over.
     h.update(|r, cx| {
         let p = &mut r.panes[0];
-        p.items.truncate(1);
+        p.queue_for_test().items.truncate(1);
         p.jump(0);
         p.stop_at_end = true;
         p.paused = false;
@@ -1182,13 +1182,13 @@ fn a_menu_no_longer_drawn_gives_the_keys_back(cx: &mut TestAppContext) {
 fn the_window_is_named_after_the_file_shown(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let named = |h: &mut Harness| (h.read(|r| r.title().map(|(name, _)| name)), h.read(|r| r.window_name.clone()));
-    assert_eq!(named(&mut h), (None, "Rosier".into()), "the library");
+    assert_eq!(named(&mut h), (None, "Rosier MetaIndexer".into()), "the library");
     open_named(&mut h, "img_0.jpg");
     h.keys("2");
     open_named(&mut h, "img_1.jpg");
     let (title, window) = named(&mut h);
     assert_eq!(title.as_deref(), Some("img_1.jpg"));
-    assert!(window.starts_with("img_1.jpg — ") && window.ends_with(" — Rosier"), "{window}");
+    assert!(window.starts_with("img_1.jpg — ") && window.ends_with(" — Rosier MetaIndexer"), "{window}");
     h.update(|r, cx| {
         r.set_focus(0);
         cx.notify();
@@ -1196,9 +1196,9 @@ fn the_window_is_named_after_the_file_shown(cx: &mut TestAppContext) {
     h.settle();
     assert_eq!(named(&mut h).0.as_deref(), Some("img_0.jpg"), "the pane chosen");
     h.keys("ctrl-shift-n");
-    assert_eq!(named(&mut h), (Some("img_0.jpg".into()), "Rosier".into()), "private");
+    assert_eq!(named(&mut h), (Some("img_0.jpg".into()), "Rosier MetaIndexer".into()), "private");
     h.keys("escape");
-    assert_eq!(named(&mut h), (None, "Rosier".into()));
+    assert_eq!(named(&mut h), (None, "Rosier MetaIndexer".into()));
 }
 
 /// Opens a GIF of `frames` frames, each `cs` hundredths of a second long, in
@@ -1376,4 +1376,60 @@ fn the_info_panel_says_copied_of_one_file(cx: &mut TestAppContext) {
     press(&mut h, at, 2);
     assert!(!h.read(|r| r.show_info));
     assert!(!h.cx.update(|window, _| window.is_fullscreen()));
+}
+
+/// A picture moved about at its own size is in the middle again once a wider pane
+/// holds all of it. It stayed where it was, cut off, and could not be moved.
+#[gpui::test]
+fn a_picture_that_fits_after_a_resize_is_all_there(cx: &mut TestAppContext) {
+    let dir = TempDir::new("resized");
+    let file = dir.0.join("Pictures/wide.png");
+    picture(&file, 1600, 300, 5);
+    let mut h = Harness::open_in(cx, dir, vec![file]);
+    h.cx.simulate_resize(gpui::size(px(600.0), px(800.0)));
+    assert!(h.wait_frame(0));
+    h.settle();
+    h.update(|r, cx| r.set_fit(0, crate::pane::Fit::Actual, cx));
+    let scale = h.read(|r| r.panes[0].px_size.0 as f32 / r.panes[0].rect.2);
+    h.update(|r, _| {
+        r.panes[0].pan = (150.0 / scale, 0.0);
+        r.panes[0].keep_in_view();
+    });
+    assert!(h.read(|r| r.panes[0].pan.0 > 0.0), "it can be moved");
+    h.cx.simulate_resize(gpui::size(px(1400.0), px(800.0)));
+    h.settle();
+    assert_eq!(h.read(|r| (r.panes[0].can_pan(), r.panes[0].pan)), (false, (0.0, 0.0)));
+}
+
+/// Actual size shows a stretched picture in its own shape, and 0 again stretches
+/// it. The fit chosen stays the one kept, and the next picture has it.
+#[gpui::test]
+fn actual_size_undoes_the_stretch(cx: &mut TestAppContext) {
+    use crate::pane::Fit;
+    let dir = TempDir::new("stretched");
+    for k in 1..=2u8 {
+        picture(&dir.0.join(format!("Pictures/p{k}.png")), 600, 600, k);
+    }
+    let file = dir.0.join("Pictures/p1.png");
+    let mut h = Harness::open_in(cx, dir, vec![file]);
+    assert!(h.wait_frame(0));
+    let size = |h: &mut Harness| {
+        h.read(|r| {
+            let p = &r.panes[0];
+            let scale = p.px_size.0 as f32 / p.rect.2;
+            let (_, _, w, h) = p.placement();
+            ((w * scale).round(), (h * scale).round())
+        })
+    };
+    h.update(|r, cx| r.set_fit(0, Fit::Stretch, cx));
+    let stretched = size(&mut h);
+    assert_ne!(stretched.0, stretched.1);
+    h.keys("0");
+    assert_eq!(size(&mut h), (600.0, 600.0));
+    assert_eq!(h.read(|r| r.panes[0].preferences().fit), Fit::Stretch);
+    h.keys("0");
+    assert_eq!(size(&mut h), stretched);
+    h.keys("0 right");
+    assert!(h.wait_for(|r| r.panes[0].on_screen().then_some(())).is_some());
+    assert_eq!(size(&mut h), stretched, "the next picture");
 }

@@ -65,7 +65,7 @@ fn a_page_picked_in_the_filmstrip_opens_with_its_pair(cx: &mut TestAppContext) {
     show_bars(&mut h);
     let name = |k: usize| format!("{k:03}.png");
     let made = |r: &Rosier, k: usize| {
-        let (b, _) = r.panes[0].book.as_ref().unwrap();
+        let b = &r.panes[0].book.as_ref().unwrap().entry;
         r.page_thumbs.get(&r.lib.entries[*b], &name(k)).is_some()
     };
     assert!(h.wait_for(|r| (0..8).all(|k| made(r, k)).then_some(())).is_some(), "the pages have their pictures");
@@ -156,7 +156,8 @@ fn a_huge_7z_has_numbers_without_pictures(cx: &mut TestAppContext) {
     show_bars(&mut h);
     assert!(h.wait_for(|r| (!r.page_thumbs.busy()).then_some(())).is_some());
     let any = h.read(|r| {
-        let (b, pages) = r.panes[0].book.as_ref().unwrap();
+        let book = r.panes[0].book.as_ref().unwrap();
+        let (b, pages) = (&book.entry, book.pages());
         pages.iter().any(|p| r.page_thumbs.get(&r.lib.entries[*b], p).is_some())
     });
     assert!(!any, "none was unpacked for the strip");
@@ -278,4 +279,312 @@ fn end_stays_private_and_on_the_last_picture(cx: &mut TestAppContext) {
     assert!(h.wait_for(|r| r.panes[0].aspects.values().any(|&a| a < 0.5).then_some(())).is_some());
     assert_eq!(h.read(|r| (r.panes[0].current(), r.panes[0].book.is_none())), (last, true));
     assert!(h.read(|r| r.session().panes[0].is_none()));
+}
+
+/// End pressed before private mode, in a comic whose tall last page is read only
+/// in it. The column goes down to the real end by itself, and the comic counts
+/// as read in public.
+#[gpui::test]
+fn end_stays_public_when_the_page_is_read_in_private(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h._dir.0.join("Pictures/long.cbz");
+    comic(&path, (0..9).map(|k| png(60, if k == 8 { 600 } else { 90 }, k * 20)));
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&path.canonicalize().ok()?)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    assert!(h.wait_frame(0));
+    h.update(|r, cx| r.set_layout(0, Some(COLUMN), cx));
+    assert!(h.wait_for(|r| r.strip_at(0).map(|_| ())).is_some());
+    let place = |r: &Rosier| (r.panes[0].page, r.panes[0].scroll);
+    let before = h.update(|r, cx| {
+        r.go_to_end(0, true, cx);
+        r.toggle_private(cx);
+        place(r)
+    });
+    assert!(h.wait_for(|r| r.panes[0].aspects.values().any(|&a| a > 5.0).then_some(())).is_some());
+    h.settle();
+    assert_eq!(h.read(|r| (place(r) != before, r.strip_at_end(0))), (true, true), "{before:?}");
+    h.update(|r, cx| r.toggle_private(cx));
+    assert!(h.read(|r| r.session().panes[0].is_some()));
+}
+
+/// A PDF with an outline has its table of contents behind the page number. A
+/// line goes to its page, and the chapter being read has the check. A comic
+/// without one has no such button.
+#[gpui::test]
+fn the_table_of_contents_goes_to_a_chapter(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::book::tests::pdf_with_contents(&dir.join("a.pdf"));
+    comic(&dir.join("b.cbz"), (1..=4).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let [a, b] =
+        ["a.pdf", "b.cbz"].map(|name| h.wait_for(|r| r.lib.find(&dir.join(name).canonicalize().ok()?)).unwrap());
+    h.update(|r, cx| r.play_in_pane(0, a, cx));
+    assert!(h.wait_for(|r| r.has_contents(0).then_some(())).is_some());
+    let single = crate::book::Layout { spread: false, rtl: false, vertical: false, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(single), cx));
+    show_bars(&mut h);
+    let at = |name: &str| crate::ui::drawn_bounds(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
+    h.cx.simulate_click(at("contents-button"), Modifiers::none());
+    h.settle();
+    assert_eq!(h.read(|r| (r.pane_menu, r.chapter_shown(0))), (Some((0, PaneMenu::Contents)), Some(0)));
+    assert!(h.wait_for(|r| r.bookmark_thumb(0, 8)).is_some(), "the pages' pictures");
+    h.cx.simulate_click(at("chapter-1"), Modifiers::none());
+    h.settle();
+    assert_eq!(h.read(|r| (r.panes[0].page, r.pane_menu, r.chapter_shown(0))), (2, None, Some(1)));
+    // Between two chapters it is the one before.
+    h.update(|r, cx| r.go_to_page(0, 6, cx));
+    assert_eq!(h.read(|r| r.chapter_shown(0)), Some(2));
+    // Two pages at a time, it is that of the later one.
+    h.update(|r, cx| r.set_layout(0, Some(crate::book::Layout { spread: true, cover: true, ..single }), cx));
+    h.update(|r, cx| r.go_to_page(0, 7, cx));
+    assert_eq!(h.read(|r| (r.panes[0].page, r.chapter_shown(0))), (7, Some(3)));
+    // Another book without one closes it.
+    show_bars(&mut h);
+    h.cx.simulate_click(at("contents-button"), Modifiers::none());
+    h.settle();
+    h.update(|r, cx| r.play_in_pane(0, b, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|o| o.entry == b).then_some(())).is_some());
+    h.settle();
+    assert!(h.read(|r| !r.has_contents(0) && !r.menu_open()));
+    assert!(crate::ui::drawn_bounds("contents-button").is_none());
+}
+
+/// A page skipped from the filmstrip's menu is passed over, the pages left pair
+/// up and no page gets another number. In the filmstrip it stays, can be looked
+/// at and comes back.
+#[gpui::test]
+fn a_page_skipped_in_the_filmstrip_is_passed_over(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h._dir.0.join("Pictures/ads.cbz");
+    comic(&path, (0..7).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&path.canonicalize().ok()?)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    assert!(h.wait_frame(0));
+    h.update(|r, cx| r.set_layout(0, Some(LTR), cx));
+    let menu_on = |h: &mut Harness, k: usize| {
+        show_bars(h);
+        let at =
+            drawn_bounds(&format!("strip-page-{k}")).unwrap_or_else(|| panic!("page {k} is in the strip")).center();
+        h.cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+        h.cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+        h.settle();
+        assert_eq!(h.read(|r| (r.pane_menu, r.menu_page.0)), (Some((0, PaneMenu::Page)), k));
+        let row = drawn_bounds("page-skip").expect("the menu is drawn").center();
+        h.cx.simulate_click(row, Modifiers::none());
+        h.settle();
+        assert_eq!(h.read(|r| r.pane_menu), None);
+    };
+    let turned = |h: &mut Harness| {
+        h.keys("home");
+        let mut seen = vec![h.read(|r| r.counter(0))];
+        for _ in 0..6 {
+            // Not on to the next file.
+            if h.read(|r| r.panes[0].page + 2 >= r.panes[0].book.as_ref().unwrap().len()) {
+                break;
+            }
+            h.keys("right");
+            seen.push(h.read(|r| r.counter(0)));
+        }
+        seen
+    };
+    assert_eq!(turned(&mut h), ["1 / 7", "2-3 / 7", "4-5 / 7", "6-7 / 7"]);
+    menu_on(&mut h, 2);
+    assert!(h.read(|r| r.skips(0, 2)));
+    assert_eq!(turned(&mut h), ["1 / 7", "2-4 / 7", "5-6 / 7", "7 / 7"]);
+    show_bars(&mut h);
+    assert!(drawn_bounds("strip-skipped-2").is_some() && drawn_bounds("strip-skipped-1").is_none());
+    // Looked at, it is alone and goes again once another page shows.
+    click_page(&mut h, 2);
+    assert_eq!(h.read(|r| r.counter(0)), "3 / 7");
+    // On to page 4, which page 2 has beside it.
+    h.keys("right");
+    assert_eq!(h.read(|r| r.counter(0)), "2-4 / 7");
+    assert_eq!(turned(&mut h), ["1 / 7", "2-4 / 7", "5-6 / 7", "7 / 7"]);
+    // From it straight to another page, that page opens with its own pair.
+    show_bars(&mut h);
+    click_page(&mut h, 2);
+    show_bars(&mut h);
+    click_page(&mut h, 4);
+    assert_eq!(h.read(|r| r.counter(0)), "5-6 / 7");
+    // A bookmark on it opens it, not the page after.
+    h.update(|r, cx| r.go_to_orig_page(0, 2, cx));
+    assert_eq!(h.read(|r| r.counter(0)), "3 / 7");
+    // Kept, in the database too, and taken away from the menu.
+    let db = h.read(|r| r.db_path.clone());
+    let kept = h.wait_for(|_| {
+        let shifts = crate::db::shifts(&crate::db::open(&db).ok()?).ok()?;
+        shifts.values().any(|s| s.skipped == [2].into()).then_some(())
+    });
+    assert!(kept.is_some());
+    menu_on(&mut h, 2);
+    assert_eq!(turned(&mut h), ["1 / 7", "2-3 / 7", "4-5 / 7", "6-7 / 7"]);
+}
+
+/// The page on screen is skipped, and the next one shows. Read to the end past
+/// a skipped last page, the comic is finished. All of its pages cannot go.
+#[gpui::test]
+fn skipping_the_page_on_screen_or_the_last_one(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h._dir.0.join("Pictures/ads.cbz");
+    comic(&path, (0..4).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&path.canonicalize().ok()?)).unwrap();
+    for vertical in [false, true] {
+        h.update(|r, cx| r.play_in_pane(0, i, cx));
+        assert!(h.wait_for(|r| r.panes[0].book.is_some().then_some(())).is_some());
+        h.update(|r, cx| r.set_layout(0, Some(Layout { spread: false, vertical, ..LTR }), cx));
+        h.update(|r, cx| r.go_to_page(0, 1, cx));
+        h.update(|r, cx| r.toggle_skip(0, 1, cx));
+        assert_eq!(h.read(|r| r.counter(0)), "3 / 4", "vertical {vertical}");
+        h.update(|r, cx| r.toggle_skip(0, 3, cx));
+        h.keys("end");
+        h.settle();
+        h.update(|r, cx| r.tick(cx));
+        assert_eq!(h.read(|r| r.lib.resume_page(i)), None, "read through, vertical {vertical}");
+        for page in [0, 2] {
+            h.update(|r, cx| r.toggle_skip(0, page, cx));
+        }
+        assert!(h.read(|r| r.panes[0].book.as_ref().unwrap().len()) == 1, "one page stays");
+        h.update(|r, cx| {
+            (0..4).filter(|&k| r.skips(0, k)).collect::<Vec<_>>().into_iter().for_each(|k| r.toggle_skip(0, k, cx));
+        });
+        assert_eq!(h.read(|r| r.panes[0].book.as_ref().unwrap().len()), 4);
+    }
+}
+
+/// Looked at in a column, a skipped page goes once it is scrolled off.
+#[gpui::test]
+fn a_skipped_page_leaves_the_column_again(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_book(&mut h, 8, COLUMN);
+    h.update(|r, cx| r.toggle_skip(0, 2, cx));
+    let len = |h: &mut Harness| h.read(|r| r.panes[0].book.as_ref().unwrap().len());
+    assert_eq!(len(&mut h), 7);
+    h.update(|r, cx| r.go_to_strip_page(0, 2, cx));
+    assert_eq!((len(&mut h), h.read(|r| r.panes[0].orig_page(r.panes[0].page))), (8, 2));
+    for _ in 0..200 {
+        if h.read(|r| r.panes[0].orig_page(r.panes[0].page)) >= 5 {
+            break;
+        }
+        h.update(|r, cx| r.scroll_strip(0, 60.0, cx));
+    }
+    assert_eq!((len(&mut h), h.read(|r| r.panes[0].orig_page(r.panes[0].page))), (7, 5));
+}
+
+/// In a column of two pages a row, the rows pair anew when the skipped page
+/// looked at goes. The place stays the start of a row.
+#[gpui::test]
+fn a_column_of_pairs_stands_on_a_row_when_a_skipped_page_goes(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_book(&mut h, 7, Layout { spread: true, cover: true, ..COLUMN });
+    h.update(|r, cx| r.toggle_skip(0, 2, cx));
+    h.update(|r, cx| r.go_to_strip_page(0, 2, cx));
+    let len = |h: &mut Harness| h.read(|r| r.panes[0].book.as_ref().unwrap().len());
+    assert_eq!(len(&mut h), 7);
+    for _ in 0..300 {
+        if len(&mut h) == 6 {
+            break;
+        }
+        h.update(|r, cx| r.scroll_strip(0, 40.0, cx));
+    }
+    assert_eq!(len(&mut h), 6, "it went");
+    h.read(|r| {
+        let p = &r.panes[0];
+        let rows = p.layout.unwrap().rows_in(6, &|_| false);
+        assert!(rows.contains(&p.page), "page {} of rows {rows:?}", p.page);
+    });
+}
+
+/// The filmstrip's menu goes with the book it is for, and with the strip.
+/// Skipping another page keeps the half of a wide one on screen.
+#[gpui::test]
+fn the_page_menu_goes_with_its_book(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    comic(&dir.join("a.cbz"), [(60, 90), (120, 90), (60, 90), (60, 90)].map(|(w, h)| png(w, h, 90)).into_iter());
+    comic(&dir.join("b.cbz"), (0..4).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let [a, b] = ["a.cbz", "b.cbz"].map(|n| h.wait_for(|r| r.lib.find(&dir.join(n).canonicalize().ok()?)).unwrap());
+    let open = |h: &mut Harness, i: usize| {
+        h.update(|r, cx| r.play_in_pane(0, i, cx));
+        assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|o| o.entry == i).then_some(())).is_some());
+        h.update(|r, cx| r.set_layout(0, Some(Layout { spread: false, ..LTR }), cx));
+        show_bars(h);
+    };
+    open(&mut h, a);
+    h.update(|r, cx| r.toggle_split_wide(cx));
+    h.update(|r, cx| r.go_to_page(0, 2, cx));
+    h.update(|r, cx| r.toggle_skip(0, 3, cx));
+    assert_eq!(h.read(|r| (r.panes[0].page, r.panes[0].orig_page(2))), (2, 1), "still the second half");
+    let with_menu = |h: &mut Harness| {
+        show_bars(h);
+        h.update(|r, cx| {
+            r.pane_menu = Some((0, PaneMenu::Page));
+            cx.notify();
+        });
+        h.settle();
+        assert!(h.read(|r| r.menu_open()));
+    };
+    with_menu(&mut h);
+    open(&mut h, b);
+    assert_eq!(h.read(|r| r.pane_menu), None);
+    with_menu(&mut h);
+    h.update(|r, cx| {
+        r.settings.filmstrip = false;
+        cx.notify();
+    });
+    h.settle();
+    assert!(h.read(|r| r.pane_menu.is_none() && !r.menu_open()));
+}
+
+/// The page before the last is skipped in private mode, in a comic opened before
+/// it, and the last one shows. The comic is not finished by that.
+#[gpui::test]
+fn skipping_in_private_mode_reads_nothing(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    open_book(&mut h, 4, Layout { spread: false, ..LTR });
+    let i = h.read(|r| r.panes[0].book.as_ref().unwrap().entry);
+    h.update(|r, cx| r.go_to_page(0, 2, cx));
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(i)), Some(2));
+    h.update(|r, cx| {
+        r.toggle_private(cx);
+        r.toggle_skip(0, 2, cx);
+        r.toggle_private(cx);
+        r.tick(cx);
+    });
+    assert_eq!(h.read(|r| (r.counter(0), r.lib.resume_page(i))), ("4 / 4".to_owned(), Some(2)));
+}
+
+/// A page skipped in one pane leaves another one on the book where it was in its
+/// tall page.
+#[gpui::test]
+fn skipping_a_page_leaves_another_pane_where_it_was(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h.read(|r| r.lib.sources[0].path.join("tall.cbz"));
+    comic(&path, (1..=5).map(|k| png(60, 900, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&path).filter(|_| !r.indexing)).unwrap();
+    h.keys("2");
+    h.update(|r, cx| {
+        for ix in 0..2 {
+            r.play_in_pane(ix, i, cx);
+        }
+    });
+    let open = |r: &Rosier| r.panes.iter().all(|p| p.book.is_some() && !p.items.is_empty()).then_some(());
+    assert!(h.wait_for(open).is_some());
+    h.update(|r, cx| (0..2).for_each(|ix| r.set_layout(ix, Some(COLUMN), cx)));
+    assert!(h.wait_for(|r| r.panes.iter().all(|p| !p.strip.is_empty()).then_some(())).is_some());
+    h.update(|r, cx| _ = r.scroll_strip(1, 120.0, cx));
+    let at = |r: &Rosier| (r.panes[1].page, r.panes[1].scroll);
+    let before = h.read(at);
+    assert!(before.1 > 50.0, "{before:?}");
+    h.update(|r, cx| r.toggle_skip(0, 3, cx));
+    assert!(h.wait_for(|r| r.panes.iter().all(|p| !p.strip.is_empty()).then_some(())).is_some());
+    assert_eq!(h.read(at), before);
 }

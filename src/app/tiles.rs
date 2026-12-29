@@ -138,9 +138,8 @@ impl Rosier {
     /// Opens the sidebar folders between `dir` and its source, so `dir` is
     /// listed.
     pub(super) fn reveal_folder(&mut self, dir: &Path) {
-        let Some(src) = self.lib.sources.iter().find(|s| dir.starts_with(&s.path)) else {
-            return;
-        };
+        let Some(si) = crate::db::source_of(&self.lib.sources, dir) else { return };
+        let src = &self.lib.sources[si];
         if dir != src.path {
             self.closed_sources.remove(&src.path);
         }
@@ -246,7 +245,7 @@ impl Rosier {
     ///
     /// The selection goes to the file that took its place, or the one before at
     /// the end, instead of back to the first.
-    pub(super) fn recompute_keeping_place(&mut self) {
+    pub(crate) fn recompute_keeping_place(&mut self) {
         let at = self.selected.and_then(|i| self.shown.iter().position(|&k| k == i));
         self.recompute_shown();
         if let Some(k) = at
@@ -483,23 +482,32 @@ impl Rosier {
         self.list.scroll_to(ListOffset { item_ix, offset_in_item: px(offset) });
     }
 
+    /// The height the grid's rows show in. A banner above them takes some of the
+    /// grid's.
+    pub(crate) fn rows_view_h(&self) -> f32 {
+        match f32::from(self.list.viewport_bounds().size.height) {
+            h if h > 0.0 => h,
+            _ => self.grid_h,
+        }
+    }
+
     /// The grid's rows on screen, each with how much of its height shows, 0 to
     /// 1.
     ///
     /// They are worked out from the scroll position, as the tiles drawn last
     /// frame include rows the list draws ahead, off screen.
     fn rows_on_screen(&self) -> Vec<(usize, f32)> {
+        self.rows_at(self.scroll_top())
+    }
+
+    /// `rows_on_screen` with the grid scrolled down to `top`.
+    fn rows_at(&self, top: f32) -> Vec<(usize, f32)> {
         let n = self.rows.rows.len();
         let row_h = self.cell_w.max(1.0);
-        // The list's own height (a banner above it takes some of the grid's).
-        let view_h = match f32::from(self.list.viewport_bounds().size.height) {
-            h if h > 0.0 => h,
-            _ => self.grid_h,
-        };
+        let view_h = self.rows_view_h();
         if n == 0 || view_h <= 0.0 {
             return Vec::new();
         }
-        let top = self.scroll_top();
         let lo = ((top / row_h).floor() as usize).min(n - 1);
         let hi = ((((top + view_h) / row_h).ceil() as usize).saturating_sub(1)).clamp(lo, n - 1);
         // A row's tiles, without the gap under them.
@@ -512,9 +520,17 @@ impl Rosier {
 
     /// The tiles of which more than `part` of the height is on screen, in the
     /// grid's order.
-    pub(super) fn tiles_on_screen(&self, part: f32) -> Vec<usize> {
+    pub(crate) fn tiles_on_screen(&self, part: f32) -> Vec<usize> {
         let rows = self.rows_on_screen().into_iter().filter(|&(_, shown)| shown > part);
         rows.flat_map(|(r, _)| self.rows.rows[r].iter().copied()).collect()
+    }
+
+    /// The tiles that come into view next when the grid scrolls on by `by` points.
+    pub(super) fn tiles_ahead(&self, by: f32) -> Vec<usize> {
+        let seen = |rows: Vec<(usize, f32)>| rows.into_iter().filter(|&(_, part)| part > 0.0).map(|(r, _)| r);
+        let on: Vec<usize> = seen(self.rows_on_screen()).collect();
+        let next = seen(self.rows_at((self.scroll_top() + by).max(0.0))).filter(|r| !on.contains(r));
+        next.flat_map(|r| self.rows.rows[r].iter().copied()).collect()
     }
 
     /// Selects the first tile on screen when the selection is off it (the grid

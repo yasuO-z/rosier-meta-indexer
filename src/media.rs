@@ -215,6 +215,11 @@ pub fn own_dirs() -> Vec<PathBuf> {
     [crate::dirs::rosier_data(), crate::dirs::rosier_cache()].iter().map(|d| canonical_or_original(d)).collect()
 }
 
+/// Whether `path` is a file with a name starting with ".", which scans leave out.
+pub fn dot_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+}
+
 /// Whether the scan of `root` leaves `path` out, as a hidden folder or file (a
 /// name starting with ".") below the root, or as one of rosier's own folders.
 pub fn scan_leaves_out(root: &Path, path: &Path) -> bool {
@@ -560,6 +565,30 @@ fn natural_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     }
     // One name goes on past the other, or they differ only in case or width.
     (i < a.len()).cmp(&(j < b.len())).then_with(|| a.cmp(b))
+}
+
+/// How large a file was at some time, and a hash of its last bytes then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tail {
+    pub size: u64,
+    hash: u64,
+}
+
+/// The tail of the first `size` bytes of the file at `path`. None when it has
+/// fewer.
+///
+/// A file that grew has the one it had before. Another file written over it
+/// does not.
+pub fn tail(path: &Path, size: u64) -> Option<Tail> {
+    use std::hash::{Hash, Hasher};
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut end = vec![0; size.min(64 << 10) as usize];
+    file.seek(std::io::SeekFrom::Start(size - end.len() as u64)).ok()?;
+    file.read_exact(&mut end).ok()?;
+    let mut hash = std::hash::DefaultHasher::new();
+    end.hash(&mut hash);
+    Some(Tail { size, hash: hash.finish() })
 }
 
 #[cfg(test)]

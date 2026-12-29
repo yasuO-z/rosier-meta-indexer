@@ -242,7 +242,11 @@ fn esc_unwinds_the_full_screen_last(cx: &mut TestAppContext) {
 
 /// Presses `key` and holds it until it repeated three times.
 fn hold(h: &mut Harness, key: &'static str) {
-    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    // As in `Harness::keys`.
+    let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+    if cfg!(target_os = "macos") {
+        keystroke.modifiers.platform = std::mem::take(&mut keystroke.modifiers.control);
+    }
     for is_held in [false, true, true, true] {
         h.cx.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
@@ -420,6 +424,10 @@ fn the_heart_and_the_eye_of_a_tile_leave_it_shut(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     let i = h.read(|r| r.shown[2]);
     let button = |h: &mut Harness, name: String| {
+        // They show while the pointer is on the tile.
+        let tile = drawn_bounds(&format!("tile-{i}")).unwrap().center();
+        h.cx.simulate_mouse_move(tile, None, Modifiers::none());
+        h.settle();
         let at = floating().into_iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}")).1.center();
         h.cx.simulate_mouse_move(at, None, Modifiers::none());
         h.cx.simulate_click(at, Modifiers::none());
@@ -433,4 +441,58 @@ fn the_heart_and_the_eye_of_a_tile_leave_it_shut(cx: &mut TestAppContext) {
         button(&mut h, format!("tile-hide-{i}"));
         assert_eq!(h.read(|r| (r.lib.is_hidden(i), r.screen)), (on, Screen::Browse));
     }
+}
+
+/// The name and the buttons of a tile are made for the one under the pointer
+/// alone, and stay on a favorite.
+#[gpui::test]
+fn only_the_tile_under_the_pointer_has_its_buttons(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let (a, b) = h.read(|r| (r.shown[1], r.shown[2]));
+    let hearts = || floating().into_iter().map(|(n, _)| n).filter(|n| n.starts_with("tile-fav-")).collect::<Vec<_>>();
+    let on = |h: &mut Harness, i: usize| {
+        h.cx.simulate_mouse_move(drawn_bounds(&format!("tile-{i}")).unwrap().center(), None, Modifiers::none());
+        h.settle();
+    };
+    on(&mut h, a);
+    assert_eq!(hearts(), [format!("tile-fav-{a}")]);
+    h.update(|r, cx| r.toggle_favorite(a, cx));
+    on(&mut h, b);
+    let mut both = hearts();
+    both.sort();
+    assert_eq!(both, [format!("tile-fav-{a}"), format!("tile-fav-{b}")]);
+    // Off the grid only the favorite keeps its heart.
+    h.cx.simulate_mouse_move(point(px(4.0), px(4.0)), None, Modifiers::none());
+    h.settle();
+    assert_eq!(hearts(), [format!("tile-fav-{a}")]);
+}
+
+/// Ctrl+0 held in a list by stars takes the stars of the picture it was pressed
+/// on alone. The next took its place, and the key went on with that.
+#[gpui::test]
+fn stars_taken_away_with_a_held_key_are_one_pictures(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    h.update(|r, cx| {
+        (0..r.lib.entries.len()).for_each(|i| r.set_rating(i, 4, cx));
+        r.set_scope(Scope::Rated, cx);
+        r.selected = r.shown.first().copied();
+    });
+    let rated = |h: &mut Harness| h.read(|r| (0..r.lib.entries.len()).filter(|&i| r.lib.rating(i) > 0).count());
+    let before = rated(&mut h);
+    hold(&mut h, "ctrl-0");
+    assert_eq!(rated(&mut h), before - 1);
+}
+
+/// Escape held closes the menu that is open, and goes no further.
+#[gpui::test]
+fn escape_held_closes_the_menu_alone(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    h.keys("right enter");
+    assert!(h.wait_frame(0));
+    h.update(|r, cx| {
+        r.pane_menu = Some((0, crate::app::PaneMenu::Fit));
+        cx.notify();
+    });
+    hold(&mut h, "escape");
+    assert_eq!(h.read(|r| (r.pane_menu.is_none(), r.screen)), (true, Screen::Split));
 }

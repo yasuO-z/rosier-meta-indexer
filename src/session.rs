@@ -58,7 +58,7 @@ pub struct PaneState {
 }
 
 /// The lines of the session file that the settings window sets.
-const SETTINGS_KEYS: [&str; 32] = [
+const SETTINGS_KEYS: [&str; 33] = [
     "scheme",
     "fade",
     "crop-margins",
@@ -84,6 +84,7 @@ const SETTINGS_KEYS: [&str; 32] = [
     "hide-folder-names",
     "background",
     "own-background",
+    "lock-after",
     "magnifier",
     "filmstrip",
     "filmstrip-size",
@@ -105,6 +106,22 @@ pub fn with_settings(text: &str, now: &Session) -> String {
         return text.to_string();
     }
     now.lines().filter(set).chain(text.lines().filter(|l| !set(l))).flat_map(|l| [l, "\n"]).collect()
+}
+
+/// The session `now` with the settings another rosier wrote to the file since this
+/// one did. Its text is `there`, and `before` is what this one wrote last. A
+/// setting changed here too is as it is here.
+pub fn with_changes_of_others(now: &str, before: &str, there: &str) -> String {
+    fn line<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        text.lines().find(|l| l.split_once(' ').is_some_and(|(k, _)| k == key))
+    }
+    let theirs = |key: &&str| line(now, key) == line(before, key) && line(there, key) != line(before, key);
+    let taken: Vec<&str> = SETTINGS_KEYS.into_iter().filter(theirs).collect();
+    if there.is_empty() || taken.is_empty() {
+        return now.to_string();
+    }
+    let kept = now.lines().filter(|l| l.split_once(' ').is_none_or(|(k, _)| !taken.contains(&k)));
+    taken.iter().filter_map(|key| line(there, key)).chain(kept).flat_map(|l| [l, "\n"]).collect()
 }
 
 /// Writes the session to `path` whole or not at all, to a file beside it that
@@ -136,6 +153,95 @@ pub fn file(db_path: &Path) -> PathBuf {
 /// break), and that setting is then not remembered.
 fn line_path(p: &Path) -> Option<&str> {
     p.to_str().filter(|s| !s.contains(['\n', '\r']))
+}
+
+/// Puts each setting that is not as it usually is.
+fn put_settings(s: &Settings, put: &mut impl FnMut(&str, &str)) {
+    let usual = Settings::default();
+    if s.start_in_library {
+        put("start", "library");
+    }
+    if s.save_memory {
+        put("save-memory", "1");
+    }
+    if s.wheel_zooms {
+        put("wheel", "zoom");
+    }
+    if s.hide_file_names {
+        put("hide-file-names", "1");
+    }
+    if s.hide_folder_names {
+        put("hide-folder-names", "1");
+    }
+    if s.video_tiles != usual.video_tiles {
+        put("video-tiles", s.video_tiles.key());
+    }
+    if s.book_tiles != usual.book_tiles {
+        put("book-tiles", s.book_tiles.key());
+    }
+    if !s.raw_with_jpeg {
+        put("raw-with-jpeg", "0");
+    }
+    if !s.stack_bursts {
+        put("stack-bursts", "0");
+    }
+    if s.search_prompts {
+        put("search-prompts", "1");
+    }
+    if !s.store_workflow {
+        put("store-workflow", "0");
+    }
+    if !s.ffprobe_fallback {
+        put("ffprobe-fallback", "0");
+    }
+    if s.blur_thumbs {
+        put("blur-thumbs", "1");
+    }
+    if !s.blur_nsfw {
+        put("blur-nsfw", "0");
+    }
+    if s.hide_nsfw {
+        put("hide-nsfw", "1");
+    }
+    if s.auto_tag_nsfw {
+        put("auto-tag-nsfw", "1");
+    }
+    if s.civitai_sync {
+        put("civitai-sync", "1");
+    }
+    if s.blur_strength != usual.blur_strength {
+        put("blur-strength", &s.blur_strength.to_string());
+    }
+    if s.own_background {
+        put("own-background", "1");
+    }
+    if s.lock_after != 0 {
+        put("lock-after", &s.lock_after.to_string());
+    }
+    if s.magnifier != usual.magnifier {
+        put("magnifier", &s.magnifier.to_string());
+    }
+    if s.sharp_photos {
+        put("sharp-photos", "1");
+    }
+    if s.sharp_books {
+        put("sharp-books", "1");
+    }
+    if !s.filmstrip {
+        put("filmstrip", "0");
+    }
+    if s.filmstrip_size != usual.filmstrip_size {
+        put("filmstrip-size", &s.filmstrip_size.to_string());
+    }
+    if s.background != usual.background {
+        put("background", s.background.key());
+    }
+    if !s.first_book.rtl {
+        put("book-direction", "ltr");
+    }
+    if s.first_book.view != usual.first_book.view {
+        put("book-view", s.first_book.view.key());
+    }
 }
 
 impl Session {
@@ -193,139 +299,20 @@ impl Session {
         if self.split_wide {
             put("split-wide", "1");
         }
-        // Each only where it is not the usual.
-        let (s, usual) = (&self.settings, Settings::default());
-        if s.start_in_library {
-            put("start", "library");
-        }
-        if s.save_memory {
-            put("save-memory", "1");
-        }
-        if s.wheel_zooms {
-            put("wheel", "zoom");
-        }
-        if s.hide_file_names {
-            put("hide-file-names", "1");
-        }
-        if s.hide_folder_names {
-            put("hide-folder-names", "1");
-        }
-        if s.video_tiles != usual.video_tiles {
-            put("video-tiles", s.video_tiles.key());
-        }
-        if s.book_tiles != usual.book_tiles {
-            put("book-tiles", s.book_tiles.key());
-        }
-        if !s.raw_with_jpeg {
-            put("raw-with-jpeg", "0");
-        }
-        if !s.stack_bursts {
-            put("stack-bursts", "0");
-        }
-        if s.search_prompts {
-            put("search-prompts", "1");
-        }
-        if !s.store_workflow {
-            put("store-workflow", "0");
-        }
-        if !s.ffprobe_fallback {
-            put("ffprobe-fallback", "0");
-        }
-        if s.blur_thumbs {
-            put("blur-thumbs", "1");
-        }
-        if !s.blur_nsfw {
-            put("blur-nsfw", "0");
-        }
-        if s.hide_nsfw {
-            put("hide-nsfw", "1");
-        }
-        if s.auto_tag_nsfw {
-            put("auto-tag-nsfw", "1");
-        }
-        if s.civitai_sync {
-            put("civitai-sync", "1");
-        }
+        put_settings(&self.settings, &mut put);
         let tags = self.nsfw_tags.replace(['\n', '\r'], " ");
         if tags != crate::nsfw::DEFAULT_TAGS {
             put("nsfw-tags", &tags);
-        }
-        if s.blur_strength != usual.blur_strength {
-            put("blur-strength", &s.blur_strength.to_string());
-        }
-        if s.own_background {
-            put("own-background", "1");
-        }
-        if s.magnifier != usual.magnifier {
-            put("magnifier", &s.magnifier.to_string());
-        }
-        if s.sharp_photos {
-            put("sharp-photos", "1");
-        }
-        if s.sharp_books {
-            put("sharp-books", "1");
-        }
-        if !s.filmstrip {
-            put("filmstrip", "0");
-        }
-        if s.filmstrip_size != usual.filmstrip_size {
-            put("filmstrip-size", &s.filmstrip_size.to_string());
-        }
-        if s.background != usual.background {
-            put("background", s.background.key());
-        }
-        if !s.first_book.rtl {
-            put("book-direction", "ltr");
-        }
-        if s.first_book.view != usual.first_book.view {
-            put("book-view", s.first_book.view.key());
         }
         put("split", &self.split.to_string());
         put("side", if self.split_side { "1" } else { "0" });
         put("player", if self.in_player { "1" } else { "0" });
         put("focused", &self.focused.to_string());
         for p in &self.panes {
-            // A pane block starts with its source; the lines after it
-            // belong to it.
-            let Some(p) = p else {
-                put("pane", "empty");
-                continue;
-            };
-            match &p.source {
-                PaneSource::Favorites => put("pane", "favorites"),
-                PaneSource::Folder(dir) => match line_path(dir) {
-                    Some(dir) => put("pane-folder", dir),
-                    None => {
-                        put("pane", "empty");
-                        continue;
-                    }
-                },
+            match p {
+                Some(p) => p.put_lines(&mut put),
+                None => put("pane", "empty"),
             }
-            if let Some(f) = p.file.as_deref().and_then(line_path) {
-                put("file", f);
-            }
-            if p.listed {
-                put("listed", "1");
-            }
-            put("shuffle", if p.preferences.shuffle { "1" } else { "0" });
-            if p.preferences.repeat_one {
-                put("repeat-one", "1");
-            }
-            if p.preferences.stop_at_end {
-                put("stop-at-end", "1");
-            }
-            if p.preferences.muted {
-                put("muted", "1");
-            }
-            if p.preferences.fit != Fit::Contain {
-                put("fit", p.preferences.fit.key());
-            }
-            if p.preferences.lock_view {
-                put("lock-view", "1");
-            }
-            put("interval", &p.preferences.interval.as_secs().to_string());
-            put("volume", &format!("{:.0}", p.preferences.volume));
-            put("speed", &p.preferences.speed.to_string());
         }
         out
     }
@@ -336,7 +323,6 @@ impl Session {
         s.panes.clear();
         for line in text.lines() {
             let Some((k, v)) = line.split_once(' ') else { continue };
-            let pane = s.panes.last_mut().and_then(Option::as_mut);
             match (k, v) {
                 ("scope", "all") => s.scope = Scope::All,
                 ("scope", "favorites") => s.scope = Scope::Favorites,
@@ -398,6 +384,7 @@ impl Session {
                     }
                 }
                 ("own-background", v) => s.settings.own_background = v == "1",
+                ("lock-after", v) => s.settings.lock_after = v.parse().unwrap_or(0),
                 ("sharp-photos", v) => s.settings.sharp_photos = v == "1",
                 ("sharp-books", v) => s.settings.sharp_books = v == "1",
                 ("filmstrip", v) => s.settings.filmstrip = v != "0",
@@ -427,68 +414,11 @@ impl Session {
                 ("pane", "favorites") => s.panes.push(Some(PaneState::new(PaneSource::Favorites))),
                 ("pane", "empty") => s.panes.push(None),
                 ("pane-folder", p) => s.panes.push(Some(PaneState::new(PaneSource::Folder(PathBuf::from(p))))),
-                ("file", f) => {
-                    if let Some(p) = pane {
-                        p.file = Some(PathBuf::from(f));
+                (k, v) => {
+                    if let Some(p) = s.panes.last_mut().and_then(Option::as_mut) {
+                        p.read_line(k, v);
                     }
                 }
-                ("listed", v) => {
-                    if let Some(p) = pane {
-                        p.listed = v == "1";
-                    }
-                }
-                ("muted", v) => {
-                    if let Some(p) = pane {
-                        p.preferences.muted = v == "1";
-                    }
-                }
-                ("fit", v) => {
-                    if let (Some(p), Some(f)) = (pane, Fit::from_key(v)) {
-                        p.preferences.fit = f;
-                    }
-                }
-                ("lock-view", v) => {
-                    if let Some(p) = pane {
-                        p.preferences.lock_view = v == "1";
-                    }
-                }
-                ("shuffle", v) => {
-                    if let Some(p) = pane {
-                        p.preferences.shuffle = v == "1";
-                    }
-                }
-                ("repeat-one", v) => {
-                    if let Some(p) = pane {
-                        p.preferences.repeat_one = v == "1";
-                    }
-                }
-                ("stop-at-end", v) => {
-                    if let Some(p) = pane {
-                        p.preferences.stop_at_end = v == "1";
-                    }
-                }
-                ("interval", v) => {
-                    if let Some(p) = pane
-                        && let Ok(secs) = v.parse::<u64>()
-                    {
-                        p.preferences.interval = clamp_interval(secs);
-                    }
-                }
-                ("volume", v) => {
-                    if let Some(p) = pane
-                        && let Ok(vol) = v.parse::<f64>()
-                    {
-                        p.preferences.volume = vol.clamp(0.0, MAX_VOLUME);
-                    }
-                }
-                ("speed", v) => {
-                    if let Some(p) = pane
-                        && let Ok(speed) = v.parse::<f64>()
-                    {
-                        p.preferences.speed = speed.clamp(0.25, 4.0);
-                    }
-                }
-                _ => {}
             }
         }
         // Sessions from before sorts had a direction: date, size and date
@@ -509,6 +439,63 @@ impl Session {
 impl PaneState {
     pub fn new(source: PaneSource) -> Self {
         PaneState { source, file: None, listed: false, preferences: PanePreferences::default() }
+    }
+
+    /// Puts the lines of this pane. They start with its source, and those after
+    /// it belong to it.
+    fn put_lines(&self, put: &mut impl FnMut(&str, &str)) {
+        match &self.source {
+            PaneSource::Favorites => put("pane", "favorites"),
+            PaneSource::Folder(dir) => match line_path(dir) {
+                Some(dir) => put("pane-folder", dir),
+                None => return put("pane", "empty"),
+            },
+        }
+        if let Some(f) = self.file.as_deref().and_then(line_path) {
+            put("file", f);
+        }
+        if self.listed {
+            put("listed", "1");
+        }
+        let p = &self.preferences;
+        put("shuffle", if p.shuffle { "1" } else { "0" });
+        if p.repeat_one {
+            put("repeat-one", "1");
+        }
+        if p.stop_at_end {
+            put("stop-at-end", "1");
+        }
+        if p.muted {
+            put("muted", "1");
+        }
+        if p.fit != Fit::Contain {
+            put("fit", p.fit.key());
+        }
+        if p.lock_view {
+            put("lock-view", "1");
+        }
+        put("interval", &p.interval.as_secs().to_string());
+        put("volume", &format!("{:.0}", p.volume));
+        put("speed", &p.speed.to_string());
+    }
+
+    /// Reads one line `put_lines` wrote after the source.
+    fn read_line(&mut self, k: &str, v: &str) {
+        let p = &mut self.preferences;
+        match k {
+            "file" => self.file = Some(PathBuf::from(v)),
+            "listed" => self.listed = v == "1",
+            "muted" => p.muted = v == "1",
+            "fit" => p.fit = Fit::from_key(v).unwrap_or(p.fit),
+            "lock-view" => p.lock_view = v == "1",
+            "shuffle" => p.shuffle = v == "1",
+            "repeat-one" => p.repeat_one = v == "1",
+            "stop-at-end" => p.stop_at_end = v == "1",
+            "interval" => p.interval = v.parse().map_or(p.interval, clamp_interval),
+            "volume" => p.volume = v.parse().map_or(p.volume, |v: f64| v.clamp(0.0, MAX_VOLUME)),
+            "speed" => p.speed = v.parse().map_or(p.speed, |v: f64| v.clamp(0.25, 4.0)),
+            _ => {}
+        }
     }
 }
 
@@ -620,6 +607,7 @@ mod tests {
                 hide_file_names: true,
                 hide_folder_names: true,
                 own_background: true,
+                lock_after: 10,
                 magnifier: 90,
                 filmstrip: false,
                 filmstrip_size: 20,
@@ -662,7 +650,7 @@ mod tests {
     fn settings_missing_or_broken_are_the_usual() {
         assert_eq!(Session::parse("fade 0\nsplit 2\n", base()).settings, Settings::default());
         let text = "start\nstart somewhere\nwheel 3\nvideo-tiles maybe\nbook-tiles 7\nsearch-prompts yes\n\
-                    blur-thumbs on\nblur-strength 101\nbackground gold\nown-background yes\nmagnifier big\nfilmstrip-size -1\n\
+                    blur-thumbs on\nblur-strength 101\nbackground gold\nown-background yes\nmagnifier big\nlock-after soon\nfilmstrip-size -1\n\
                     book-direction up\nbook-view four\n";
         assert_eq!(Session::parse(text, base()).settings, Settings::default());
         assert!(!base().to_text().contains("start"), "the usual is not written");
@@ -694,6 +682,7 @@ mod tests {
             hide_file_names: true,
             hide_folder_names: true,
             own_background: true,
+            lock_after: 10,
             magnifier: 90,
             filmstrip: false,
             filmstrip_size: 20,

@@ -124,7 +124,7 @@ fn a_book_opened_in_private_keeps_out_of_the_session_when_its_view_changes(cx: &
     let a = h.wait_for(|r| r.lib.find(&dir.join("a.cbz").canonicalize().ok()?)).unwrap();
     h.keys("ctrl-shift-n");
     h.update(|r, cx| r.play_in_pane(0, a, cx));
-    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|(o, _)| *o == a).then_some(())).is_some());
+    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|b| b.entry == a).then_some(())).is_some());
     h.keys("ctrl-shift-n");
     assert!(!h.read(|r| r.private));
     h.update(|r, cx| r.toggle_book(0, cx));
@@ -149,7 +149,7 @@ fn private_mode_keeps_no_history(cx: &mut TestAppContext) {
     assert!(h.read(|r| r.private));
     let _ = std::fs::remove_file(&session);
     h.update(|r, cx| r.play_in_pane(0, a, cx));
-    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|(o, _)| *o == a).then_some(())).is_some());
+    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|b| b.entry == a).then_some(())).is_some());
     h.keys("left");
     h.keys("left");
     h.update(|r, cx| {
@@ -208,7 +208,7 @@ fn a_pane_opened_in_private_mode_stays_private(cx: &mut TestAppContext) {
     let a = h.wait_for(|r| r.lib.find(&dir.join("secret.cbz").canonicalize().ok()?)).unwrap();
     h.keys("ctrl-shift-n");
     h.update(|r, cx| r.play_in_pane(0, a, cx));
-    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|(o, _)| *o == a).then_some(())).is_some());
+    assert!(h.wait_for(|r| r.panes[0].book.as_ref().is_some_and(|b| b.entry == a).then_some(())).is_some());
     h.keys("left");
     h.keys("left");
     h.keys("escape");
@@ -420,6 +420,34 @@ fn a_bookmark_made_as_rosier_quits_goes_with_the_private_folder(cx: &mut TestApp
     assert!(crate::db::sources(&conn).unwrap().iter().all(|s| !book.starts_with(&s.path)));
 }
 
+/// A mark made just before a private folder is taken out by hand goes with it.
+/// Saved after the folder went, it stayed in the database for good, as nothing
+/// tells any more that the folder was private.
+#[gpui::test(iterations = 5)]
+fn a_mark_made_just_before_a_private_folder_goes_is_gone_too(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let secret = h._dir.0.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    crate::book::tests::zip_of(&secret.join("a.cbz"), &[("01.pgm", PAGE), ("02.pgm", PAGE)]);
+    let book = secret.canonicalize().unwrap().join("a.cbz");
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.dropped(std::slice::from_ref(&secret), None, cx));
+    assert!(h.wait_for(|r| r.lib.find(&book).filter(|_| !r.indexing)).is_some());
+    h.update(|r, cx| {
+        for page in 0..40 {
+            r.save(crate::app::Mark::Bookmarks(book.clone(), vec![(page, true)]));
+        }
+        r.save(crate::app::Mark::Crop(book.clone(), true));
+        let id = r.lib.sources.iter().find(|s| book.starts_with(&s.path)).unwrap().id;
+        r.remove_source(id, cx);
+    });
+    assert!(h.wait_for(|r| r.lib.find(&book).is_none().then_some(())).is_some());
+    h.settle();
+    let conn = crate::db::open(&h.read(|r| r.db_path.clone())).unwrap();
+    assert!(crate::db::bookmarks(&conn).unwrap().is_empty());
+    assert!(crate::db::crops(&conn).unwrap().is_empty());
+}
+
 /// "Add folder" in private mode, on a folder around the library's own, adds it
 /// for good, as outside private mode. The library's files keep their stars
 /// after a restart.
@@ -492,7 +520,7 @@ fn bookmarks_made_in_private_mode_leave_no_thumbnail(cx: &mut TestAppContext) {
     assert!(h.wait_frame(0));
     let marks = std::collections::BTreeSet::from([0]);
     h.update(|r, cx| {
-        r.lib.bookmarks.insert(path.clone(), marks.into_iter().collect());
+        r.lib.bookmarks.set(&path, Some(marks.into_iter().collect()));
         r.make_bookmark_thumbs(0, cx);
     });
     assert!(h.wait_for(|r| r.bookmark_thumbs.values().any(Option::is_some).then_some(())).is_some(), "it is drawn");
@@ -568,4 +596,208 @@ fn a_folder_dropped_in_private_mode_is_never_in_the_session(cx: &mut TestAppCont
     let dir = h.close();
     let written = std::fs::read_to_string(crate::session::file(&dir.0.join("data/rosier.db"))).unwrap();
     assert!(!written.contains("secret"), "{written}");
+}
+
+/// The picture on screen goes in private mode and the next one takes its place.
+/// That one was seen in private mode only, and stays out of the session. It
+/// counted as opened when the first one was.
+#[gpui::test]
+fn a_picture_that_took_anothers_place_in_private_stays_out_of_the_session(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let root = h.read(|r| r.lib.sources[0].path.clone());
+    let path = root.join("trip/img_2.jpg");
+    let first = h.read(|r| r.lib.find(&path).unwrap());
+    h.update(|r, _| r.select(first));
+    h.keys("enter");
+    assert!(h.wait_frame(0));
+    assert!(h.read(|r| r.session().panes[0].is_some()));
+    h.keys("ctrl-shift-n");
+    std::fs::remove_file(&path).unwrap();
+    h.update(|r, cx| r.rescan(cx));
+    assert!(h.wait_for(|r| r.lib.find(&path).is_none().then_some(())).is_some());
+    assert!(h.wait_frame(0));
+    h.keys("ctrl-shift-n");
+    assert!(!h.read(|r| r.private));
+    assert!(h.read(|r| r.panes[0].current().is_some() && r.session().panes[0].is_none()));
+}
+
+/// How far a book was scrolled in private mode is not kept once the mode ends,
+/// for a book opened before it. Turning its pages was not kept already.
+#[gpui::test]
+fn a_book_scrolled_in_private_mode_keeps_its_page_from_before(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    comic(&dir.join("a.cbz"), (1..=8).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let a = h.wait_for(|r| r.lib.find(&dir.join("a.cbz").canonicalize().ok()?)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, a, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.is_some().then_some(())).is_some());
+    let vertical = crate::book::Layout { spread: false, rtl: false, vertical: true, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(vertical), cx));
+    let down_to = |h: &mut Harness, page: usize| {
+        for _ in 0..800 {
+            if h.read(|r| r.panes[0].page) >= page {
+                return;
+            }
+            h.update(|r, cx| r.scroll_strip(0, 20.0, cx));
+        }
+        panic!("page {page} not reached");
+    };
+    down_to(&mut h, 1);
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(a)), Some(1));
+    h.keys("ctrl-shift-n");
+    down_to(&mut h, 3);
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(a)), Some(1), "the page reached in private is not kept");
+    // Read on after it, it is.
+    down_to(&mut h, 4);
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(a)), Some(4));
+}
+
+/// A slideshow that stops at the end after private mode was left shows the last
+/// picture again. It was seen in private mode only and stays out of the session.
+#[gpui::test]
+fn a_slideshow_stopping_after_private_mode_records_nothing(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    h.keys("ctrl-shift-n right enter");
+    assert!(h.wait_frame(0));
+    let last = h.read(|r| r.panes[0].items.len() - 1);
+    h.update(|r, cx| {
+        r.panes[0].jump(last);
+        r.load_current(0, cx);
+        r.panes[0].stop_at_end = true;
+    });
+    assert!(h.wait_frame(0));
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| {
+        r.panes[0].auto_step_next = true;
+        r.advance(0, 1, cx);
+    });
+    h.settle();
+    assert!(h.read(|r| r.panes[0].paused && r.panes[0].pos == last));
+    assert!(h.read(|r| r.session().panes[0].is_none()));
+}
+
+/// A comic read in vertical scroll in private mode is written over by a shorter
+/// one after the mode. The column moves up to stay within its end, which is not
+/// the user reading it, so it stays out of the session.
+#[gpui::test]
+fn a_column_that_moves_by_itself_stays_private(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.cbz");
+    comic(&path, (1..=8).map(|k| png(60, 60, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let a = h.wait_for(|r| r.lib.find(&path.canonicalize().ok()?)).unwrap();
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.play_in_pane(0, a, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.is_some().then_some(())).is_some());
+    let vertical = crate::book::Layout { spread: false, rtl: false, vertical: true, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(vertical), cx));
+    h.update(|r, cx| r.go_to_page(0, 3, cx));
+    h.settle();
+    h.keys("ctrl-shift-n");
+    comic(&path, (1..=4).map(|k| png(60, 60, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    assert!(
+        h.wait_for(|r| (r.panes[0].book.as_ref().map(|b| b.len()) == Some(4)).then_some(())).is_some(),
+        "its new pages"
+    );
+    h.settle();
+    assert!(h.read(|r| r.session().panes[0].is_none()));
+}
+
+/// Part of a tall last page is scrolled in private mode and the rest after it.
+/// The comic is then read through.
+#[gpui::test]
+fn a_page_finished_after_private_mode_is_finished(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    comic(&dir.join("t.cbz"), [png(60, 90, 90), png(60, 1500, 90)].into_iter());
+    h.update(|r, cx| r.rescan(cx));
+    let a = h.wait_for(|r| r.lib.find(&dir.join("t.cbz").canonicalize().ok()?)).unwrap();
+    h.update(|r, cx| r.play_in_pane(0, a, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.is_some().then_some(())).is_some());
+    let vertical = crate::book::Layout { spread: false, rtl: false, vertical: true, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(vertical), cx));
+    for _ in 0..200 {
+        if h.read(|r| r.panes[0].page) == 1 {
+            break;
+        }
+        h.update(|r, cx| r.scroll_strip(0, 20.0, cx));
+    }
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(a)), Some(1));
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.scroll_strip(0, 200.0, cx));
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.scroll_strip(0, 1.0e6, cx));
+    h.update(|r, cx| r.tick(cx));
+    assert_eq!(h.read(|r| r.lib.resume_page(a)), None, "read through");
+}
+
+/// A comic read in private mode is made larger after it, in vertical scroll. It
+/// is at the same place and stays out of the session.
+#[gpui::test]
+fn a_column_made_larger_stays_private(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("Pictures/comics");
+    std::fs::create_dir_all(&dir).unwrap();
+    comic(&dir.join("a.cbz"), (1..=4).map(|k| png(60, 300, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let a = h.wait_for(|r| r.lib.find(&dir.join("a.cbz").canonicalize().ok()?)).unwrap();
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.play_in_pane(0, a, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.is_some().then_some(())).is_some());
+    let vertical = crate::book::Layout { spread: false, rtl: false, vertical: true, cover: false };
+    h.update(|r, cx| r.set_layout(0, Some(vertical), cx));
+    h.update(|r, cx| r.go_to_page(0, 1, cx));
+    h.settle();
+    h.keys("ctrl-shift-n");
+    let before = h.read(|r| r.panes[0].scroll);
+    h.update(|r, cx| r.zoom_strip(0, 0.7, cx));
+    assert_ne!(h.read(|r| r.panes[0].scroll), before);
+    assert!(h.read(|r| r.session().panes[0].is_none()));
+}
+
+/// Home on the first page of a book opened in private mode leaves it out of the
+/// ones opened last.
+#[gpui::test]
+fn home_in_a_book_opened_in_private_mode_notes_nothing(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let path = h.read(|r| r.lib.sources[0].path.join("quiet.cbz"));
+    comic(&path, (1..=4).map(|k| png(60, 90, k * 30)));
+    h.update(|r, cx| r.rescan(cx));
+    let i = h.wait_for(|r| r.lib.find(&path).filter(|_| !r.indexing)).unwrap();
+    h.keys("ctrl-shift-n");
+    h.update(|r, cx| r.play_in_pane(0, i, cx));
+    assert!(h.wait_for(|r| r.panes[0].book.as_ref().map(|_| ())).is_some());
+    h.keys("ctrl-shift-n home");
+    assert!(h.read(|r| r.lib.recent.paths().all(|p| p != path)));
+}
+
+/// A folder hidden inside one another rosier shows in private mode is not listed
+/// among the hidden ones here, nor is anything else of it.
+#[gpui::test]
+fn a_folder_hidden_in_private_mode_is_not_named_elsewhere(cx: &mut TestAppContext) {
+    let mut h = Harness::open(cx, true);
+    let dir = h._dir.0.join("elsewhere");
+    picture(&dir.join("sub/other.png"), 40, 30, 4);
+    let dir = dir.canonicalize().unwrap();
+    // As the other rosier leaves it in the library both have.
+    let db = h.read(|r| r.db_path.clone());
+    let conn = crate::db::open(&db).unwrap();
+    crate::db::add_source_in(&conn, &dir, true).unwrap();
+    crate::db::set_excluded(&conn, &dir.join("sub"), true).unwrap();
+    // The library is read again.
+    h.update(|r, cx| r.set_hidden(dir.join("none"), false, cx));
+    h.settle();
+    assert!(h.wait_for(|r| (!r.indexing).then_some(())).is_some());
+    assert_eq!(h.read(|r| (r.lib.sources.len(), r.lib.excluded.clone())), (1, vec![]));
 }

@@ -76,6 +76,11 @@ impl Rosier {
             // changed in public since.
             self.public_scope.get_or_insert_with(|| self.scope.clone());
         }
+        // A video sought in private mode stands where nobody is to know. It is
+        // noted again once it has played on from there.
+        for p in &mut self.panes {
+            p.quiet_at = p.video.as_ref().filter(|_| self.private).map(|video| video.status().0);
+        }
         self.private = !self.private;
         // What is looked at in private mode leaves no thumbnail on disk.
         self.thumbs.keep = !self.private;
@@ -88,19 +93,22 @@ impl Rosier {
         cx.notify();
     }
 
-    /// Whether pane `p` shows a folder only looked at (see `looked`).
+    /// Whether pane `p` shows a folder only looked at (see `looked`), or files given
+    /// together, which the next start does not know of either.
     pub(crate) fn looking_at(&self, p: &Pane) -> bool {
         let file = p.current().and_then(|i| self.lib.entries.get(i));
-        file.is_some_and(|e| !crate::library::kept(e.id))
-            || matches!(&p.source, Some(PaneSource::Folder(d)) if self.looked.has(d))
+        p.given
+            || file.is_some_and(|e| !crate::library::kept(e.id))
+            // One of the library's own files is not, though another there is.
+            || matches!(&p.source, Some(PaneSource::Folder(d)) if self.looked.has(d) && !self.held(d))
     }
 
     /// Writes the session when it changed since the last write.
     ///
-    /// While a pane shows a folder only looked at, the panes from before stay
-    /// for the next start, and only the settings are written. In private mode
-    /// all else stays as it was before, and only what the settings window sets
-    /// is written.
+    /// A pane that shows a folder only looked at is written with what it showed
+    /// before. Started with a file from outside and fewer panes than before, all
+    /// of them stay as they were until the user chooses how many there are. In
+    /// private mode only what the settings window sets is written.
     pub(crate) fn save_session(&mut self) {
         if !self.loaded || self.screen == Screen::Onboarding || self.restore.is_some() {
             return;
@@ -110,19 +118,47 @@ impl Rosier {
             return self.write_session(text);
         }
         let mut now = self.session();
-        if self.panes.iter().any(|p| self.looking_at(p)) {
-            let before = Session::parse(&self.saved_session, self.session());
-            now.split = before.split;
-            now.split_side = before.split_side;
-            now.in_player = before.in_player;
-            now.focused = before.focused;
-            now.panes = before.panes;
+        let looked: Vec<bool> = self.panes.iter().map(|p| self.looking_at(p)).collect();
+        let before = looked.contains(&true).then(|| Session::parse(&self.saved_session, self.session()));
+        match before {
+            // Started with a file from outside, with fewer panes than before.
+            Some(before) if !self.split_chosen && before.split != self.panes.len() => {
+                now.in_player = before.in_player;
+                now.split = before.split;
+                now.split_side = before.split_side;
+                now.focused = before.focused;
+                now.panes = before.panes;
+            }
+            before => {
+                self.not_back.retain(|place| !self.panes.iter().any(|p| p.place == *place && p.source.is_some()));
+                let kept: Vec<bool> =
+                    self.panes.iter().zip(&looked).map(|(p, l)| *l || self.not_back.contains(&p.place)).collect();
+                for (ix, p) in self.panes.iter().enumerate() {
+                    if kept[ix] {
+                        now.panes[ix] = self.panes_before.get(&p.place).cloned();
+                    } else if let Some(state) = now.panes[ix].clone() {
+                        self.panes_before.insert(p.place, state);
+                    } else {
+                        self.panes_before.remove(&p.place);
+                    }
+                }
+                if let Some(before) = before {
+                    let others = now.panes.iter().zip(&kept).any(|(state, kept)| state.is_some() && !kept);
+                    now.in_player = if others { now.in_player } else { before.in_player };
+                }
+            }
         }
         self.write_session(now.to_text());
     }
 
     fn write_session(&mut self, text: String) {
-        if text != self.saved_session && session::write(&session::file(&self.db_path), &text).is_ok() {
+        if text == self.saved_session {
+            return;
+        }
+        let file = session::file(&self.db_path);
+        let there = std::fs::read_to_string(&file).unwrap_or_default();
+        let whole = session::with_changes_of_others(&text, &self.saved_session, &there);
+        if session::write(&file, &whole).is_ok() {
             self.saved_session = text;
         }
     }
@@ -151,6 +187,7 @@ impl Rosier {
         self.lib.set_hide_nsfw(s.settings.hide_nsfw);
         self.tell_memory();
         self.split_side = s.split_side;
+        self.panes_before = s.panes.iter().cloned().enumerate().filter_map(|(k, state)| Some((k, state?))).collect();
         self.panes = (0..s.split).map(Pane::at_place).collect();
         self.focused = s.focused.min(s.split - 1);
     }
@@ -192,18 +229,33 @@ impl Rosier {
                 })
             };
             let opened = self.stacks.opened(&self.shown);
-            let listed = state.listed && at(&opened).is_some();
-            let items = if listed { opened } else { self.lib.items_for(&state.source) };
+            // The favorites, with the library on something else since, are their own
+            // list again.
+            let of_it = (state.source == PaneSource::Favorites) == (self.scope == Scope::Favorites);
+            let listed = state.listed && of_it && at(&opened).is_some();
+            let mut source = state.source;
+            let mut items = if listed { opened } else { self.lib.items_for(&source) };
+            // Without that list, a file it reached in another folder than the
+            // one it began in is in its own folder.
+            if !listed
+                && at(&items).is_none()
+                && let Some(folder) = file.and_then(|i| self.lib.path(i)?.parent())
+            {
+                let own = PaneSource::Folder(folder.to_path_buf());
+                let there = self.lib.items_for(&own);
+                if at(&there).is_some() {
+                    (source, items) = (own, there);
+                }
+            }
             if items.is_empty() {
                 continue;
             }
             let pos = at(&items).unwrap_or(0);
             let pane = &mut self.panes[ix];
-            pane.pos = pos;
-            pane.items = items;
-            pane.unshuffled = None;
+            pane.open_list(items, pos);
             pane.listed = listed;
-            pane.source = Some(state.source);
+            pane.kinds = if listed { self.kind } else { crate::library::KindFilter::All };
+            pane.source = Some(source);
             pane.restore_preferences(state.preferences);
             // What was playing comes back paused: a video starting by itself
             // on launch is a surprise.
@@ -249,7 +301,12 @@ impl Rosier {
     /// Loads what panes restored from the last session show, the first time
     /// the player is on screen.
     pub(super) fn load_waiting_panes(&mut self, cx: &mut Context<Self>) {
-        for ix in 0..self.panes.len() {
+        self.load_waiting_beside(None, cx);
+    }
+
+    /// `load_waiting_panes`, but for pane `loading`, whose file is being read.
+    pub(super) fn load_waiting_beside(&mut self, loading: Option<usize>, cx: &mut Context<Self>) {
+        for ix in (0..self.panes.len()).filter(|&ix| Some(ix) != loading) {
             let p = &self.panes[ix];
             if p.frame.is_none() && p.video.is_none() && p.error.is_none() && p.current().is_some() {
                 // Opened in private mode or not as it was: one still loading,

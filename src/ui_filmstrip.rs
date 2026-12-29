@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use gpui::{AnyElement, Context, HoverListenerMode, MouseMoveEvent, div, img, prelude::*, px};
 
-use crate::app::Rosier;
+use crate::app::{PaneMenu, Rosier};
+use crate::assets::Icon;
 use crate::theme;
-use crate::ui::DrawnAs as _;
+use crate::ui::{DrawnAs as _, icon};
 use crate::ui_controls::PILL_H;
+use crate::ui_menus::PAGE_MENU_W;
 
 /// Side of a filmstrip thumbnail at rest. `STRIP_GAP` is the gap between two.
 const STRIP_SIDE: f32 = 56.0;
@@ -176,6 +178,74 @@ fn whole_in(side: f32, (iw, ih): (f32, f32)) -> (f32, f32) {
 /// The shape of a page whose picture is not there yet.
 const PAGE_GUESS: (f32, f32) = (1.0, crate::strip::GUESS);
 
+/// One place of the strip.
+struct Slot {
+    /// Which of the pane's files or pages it shows.
+    k: usize,
+    side: f32,
+    zoom: f32,
+    /// Whether the pane shows it now.
+    on_screen: bool,
+    /// Whether the pointer is over it.
+    pointed: bool,
+}
+
+/// `strip`, pane `ix`'s filmstrip, with the pointer's moves, wheel and clicks its own,
+/// not those of the pane under it (in a split view that pane would become the chosen
+/// one). The strip is `w` wide at `left` in an area that starts at window x `origin_x`,
+/// and drawn `zoom` times as large.
+fn hears_pointer(
+    strip: gpui::Stateful<gpui::Div>,
+    ix: usize,
+    origin_x: f32,
+    (left, w): (f32, f32),
+    zoom: f32,
+    cx: &mut Context<Rosier>,
+) -> gpui::Stateful<gpui::Div> {
+    strip
+        .occlude()
+        // The wheel steps here as on the picture.
+        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+            this.wheel_over_pane(ix, true, ev, cx);
+        }))
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            // In the area's own x (it starts at origin_x).
+            let x = f32::from(ev.position.x) - origin_x;
+            this.strip_x = Some(x);
+            this.pointer_moved(Some(ix), cx);
+            // At the very ends of the strip: slide that way.
+            // Only the outer edge, so moving over the end
+            // thumbnails to compare them does not slide.
+            let at = x / zoom;
+            let edge = if at < left + STRIP_EDGE {
+                -1
+            } else if at > left + w - STRIP_EDGE {
+                1
+            } else {
+                0
+            };
+            this.rest_on_strip_edge(edge);
+            cx.notify();
+        }))
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+            // The strip can come up under a resting pointer,
+            // which then leaves the pane with no move over the
+            // strip to say where it is (gpui 0.3).
+            if *hovered {
+                this.strip_x = Some(f32::from(window.mouse_position().x) - origin_x);
+                this.hover_pane = Some(ix);
+                cx.notify();
+            } else {
+                this.strip_x = None;
+                this.rest_on_strip_edge(0);
+                // Left alone, the strip centres on the picture again.
+                this.strip_shift = (0, 0, 0.0);
+                cx.notify();
+            }
+        }))
+}
+
 impl Rosier {
     /// What pane `ix`'s filmstrip shows. None when it has none, as for a video,
     /// a book still opening or a single picture.
@@ -184,15 +254,26 @@ impl Rosier {
         if p.video.is_some() {
             return None;
         }
-        let (n, at) = p.book.as_ref().map_or((p.items.len(), p.pos), |(_, pages)| (pages.len(), p.page));
-        if n < 2 || at >= n {
+        let (at, shown) = p.place();
+        // Skipped pages are in the strip, to have them back.
+        let (n, place): (usize, &dyn Fn(usize) -> usize) = match &p.book {
+            Some(b) => (b.all_pages().len(), &|k| b.place_of(k)),
+            None => (shown, &|k| k),
+        };
+        if n < 2 || at >= shown {
             return None;
         }
         let paired = p.layout.filter(|_| p.book.is_some() || !p.steps_at_random());
-        let mut reel = Reel { n, at, on_screen: Vec::new(), rtl: self.reads_rtl(ix), book: p.book.clone() };
-        let on_screen = paired.map_or_else(|| vec![at], |l| l.shown_pages(at, n, &self.alone(ix)));
-        reel.on_screen = on_screen.into_iter().map(|k| reel.flip(k)).collect();
-        reel.at = reel.flip(at);
+        let mut reel = Reel {
+            n,
+            at: place(at),
+            on_screen: Vec::new(),
+            rtl: self.reads_rtl(ix),
+            book: p.book.as_ref().map(|b| (b.entry, b.all_pages().clone())),
+        };
+        let on_screen = paired.map_or_else(|| vec![at], |l| l.shown_pages(at, shown, &self.alone(ix)));
+        reel.on_screen = on_screen.into_iter().map(|k| reel.flip(place(k))).collect();
+        reel.at = reel.flip(reel.at);
         Some(reel)
     }
 
@@ -318,196 +399,211 @@ impl Rosier {
             }
             self.flush_wanted();
         }
+        // Faded out it is not there at all: the thumbnails took clicks meant
+        // for the pane, the second one of a double click on a tile too.
+        if !visible {
+            return None;
+        }
         let items: Vec<_> = order
             .iter()
             .map(|&k| {
                 let side = size(k);
-                let x = centre_x(k) - side / 2.0;
-                let on_screen = reel.on_screen.contains(&k);
+                let slot = Slot {
+                    k: reel.flip(k),
+                    side,
+                    zoom,
+                    on_screen: reel.on_screen.contains(&k),
+                    pointed: pointed == Some(k),
+                };
                 let place = div()
                     .id(("strip", k))
                     .absolute()
-                    .left(z(x))
+                    .left(z(centre_x(k) - side / 2.0))
                     .bottom(z(6.0))
                     .size(z(side))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer();
-                let k = reel.flip(k);
-                if let Some((b, pages)) = &reel.book {
-                    let image = self.page_thumbs.get(&self.lib.entries[*b], &pages[k]);
-                    let shape = image.map_or(PAGE_GUESS, |image| {
-                        let sz = image.size(0);
-                        (i32::from(sz.width) as f32, i32::from(sz.height) as f32)
-                    });
-                    let (pw, ph) = whole_in(side, shape);
-                    let number = self.panes[ix].orig_page(k) + 1;
-                    let pages = pages.clone();
-                    return place
-                        .items_end()
-                        .child(
-                            div()
-                                .drawn_as(|| format!("strip-page-{k}"))
-                                .relative()
-                                .w(z(pw))
-                                .h(z(ph))
-                                .overflow_hidden()
-                                .rounded(px(theme::RADIUS / 2.0))
-                                .bg(gpui::rgb(0x3a3a40))
-                                .children(
-                                    image.map(|image| img(image.clone()).size_full().rounded(px(theme::RADIUS / 2.0))),
-                                )
-                                // An edge, as pages are mostly white and overlap.
-                                .child({
-                                    let over = div().absolute().inset_0().rounded(px(theme::RADIUS / 2.0));
-                                    if on_screen {
-                                        over.border_2().border_color(theme::accent())
-                                    } else {
-                                        over.border_1().border_color(gpui::rgba(0x00000060))
-                                    }
-                                }),
-                        )
-                        .when(pointed == Some(reel.flip(k)), |d| {
-                            d.child(
-                                div()
-                                    .drawn_as(|| "strip-number".into())
-                                    .absolute()
-                                    .bottom(px(6.0))
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(theme::RADIUS / 2.0))
-                                    .bg(gpui::rgba(0x000000b8))
-                                    .text_size(px(12.0))
-                                    .text_color(gpui::white())
-                                    .child(number.to_string()),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                            // Another book may have opened between the drawing
-                            // and the click.
-                            let Some(reel) = this.reel(ix) else { return };
-                            let same = reel.book.as_ref().is_some_and(|(_, now)| Arc::ptr_eq(now, &pages));
-                            if same && !reel.on_screen.contains(&reel.flip(k)) {
-                                this.go_to_page(ix, k, cx);
-                            }
-                        }));
+                match &reel.book {
+                    Some((b, pages)) => self.strip_page(place, ix, &slot, (*b, pages), origin_x, cx),
+                    None => self.strip_picture(place, ix, &slot, cx),
                 }
-                let i = self.panes[ix].items[k];
-                // By file, as on the grid's tiles: a rescan can land between
-                // the drawing and the click.
-                let file: std::rc::Rc<std::path::Path> = self.lib.entries[i].path.as_path().into();
-                let thumb = self.viewer_thumbs().get(i).map(|image| {
-                    let sz = image.size(0);
-                    let (iw, ih) = (i32::from(sz.width).max(1) as f32, i32::from(sz.height).max(1) as f32);
-                    let fill = side + 4.0 / zoom;
-                    let scale = (fill / iw).max(fill / ih);
-                    img(image.clone()).w(z(iw * scale)).h(z(ih * scale)).flex_none()
-                });
-                place
-                    .overflow_hidden()
-                    .rounded(px(theme::RADIUS))
-                    .bg(gpui::rgba(0xffffff18))
-                    .when(on_screen, |d| d.border_2().border_color(theme::accent()))
-                    .children(thumb)
-                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        let Some(i) = this.lib.find(&file) else { return };
-                        // `k` first: a list may hold a file twice.
-                        let Some(items) = this.panes.get(ix).map(|p| &p.items) else { return };
-                        let at = if items.get(k) == Some(&i) { Some(k) } else { items.iter().position(|&n| n == i) };
-                        let Some(k) = at else { return };
-                        if this.panes[ix].pos != k {
-                            // A jump by the user, like a key: shown at once, no fade.
-                            this.panes[ix].jump(k);
-                            this.load_current(ix, cx);
-                            this.note_opened(ix);
-                        }
-                    }))
             })
             .collect();
-        // Faded out it is not there at all: the thumbnails took clicks meant
-        // for the pane, the second one of a double click on a tile too.
-        visible.then(|| {
-            div()
-                .id(("filmstrip", ix))
-                .floats_as(|| "filmstrip".into())
-                .absolute()
-                .left(z(glass_left))
-                .bottom(bottom)
-                .w(z(glass_w))
-                .h(z(height))
-                // A file dropped on it is for the pane, which does not hear
-                // of it under the strip.
-                .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
-                    this.dropped(paths.paths(), Some(ix), cx);
-                }))
-                // Its clicks are for the strip, not the pane under it (in a
-                // split view that pane would become the chosen one).
-                .map(|d| {
-                    d.occlude()
-                        // The wheel steps here as on the picture.
-                        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-                            this.wheel_over_pane(ix, true, ev, cx);
-                        }))
-                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                            // In the area's own x (it starts at origin_x).
-                            let x = f32::from(ev.position.x) - origin_x;
-                            this.strip_x = Some(x);
-                            this.pointer_moved(Some(ix), cx);
-                            // At the very ends of the strip: slide that way.
-                            // Only the outer edge, so moving over the end
-                            // thumbnails to compare them does not slide.
-                            let at = x / zoom;
-                            let edge = if at < glass_left + STRIP_EDGE {
-                                -1
-                            } else if at > glass_left + glass_w - STRIP_EDGE {
-                                1
-                            } else {
-                                0
-                            };
-                            this.rest_on_strip_edge(edge);
-                            cx.notify();
-                        }))
-                        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-                        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                            // The strip can come up under a resting pointer,
-                            // which then leaves the pane with no move over the
-                            // strip to say where it is (gpui 0.3).
-                            if *hovered {
-                                this.strip_x = Some(f32::from(window.mouse_position().x) - origin_x);
-                                this.hover_pane = Some(ix);
-                                cx.notify();
-                            } else {
-                                this.strip_x = None;
-                                this.rest_on_strip_edge(0);
-                                // Left alone, the strip centres on the picture again.
-                                this.strip_shift = (0, 0, 0.0);
-                                cx.notify();
-                            }
-                        }))
-                })
-                // Glass at the resting height, made like the player bar's.
-                .child(
-                    crate::ui::media_glass(blur, crate::ui::GlassShape::Panel)
-                        .absolute()
-                        .left_0()
-                        .bottom_0()
-                        .w_full()
-                        .h(z(STRIP_GLASS_H)),
-                )
-                // The pictures, cut off at the glass's ends as they slide.
-                .child(
+        let strip = div()
+            .id(("filmstrip", ix))
+            .floats_as(|| "filmstrip".into())
+            .absolute()
+            .left(z(glass_left))
+            .bottom(bottom)
+            .w(z(glass_w))
+            .h(z(height))
+            // A file dropped on it is for the pane, which does not hear
+            // of it under the strip.
+            .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                this.dropped(paths.paths(), Some(ix), cx);
+            }))
+            .map(|d| hears_pointer(d, ix, origin_x, (glass_left, glass_w), zoom, cx))
+            // Glass at the resting height, made like the player bar's.
+            .child(
+                crate::ui::media_glass(blur, crate::ui::GlassShape::Panel)
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .h(z(STRIP_GLASS_H)),
+            )
+            // The pictures, cut off at the glass's ends as they slide.
+            .child(
+                div()
+                    .absolute()
+                    .left(z(4.0))
+                    .top(z(-top_room))
+                    .w(z(glass_w - 8.0))
+                    .h(z(height + top_room))
+                    .overflow_hidden()
+                    .child(div().relative().left(z(-4.0)).size_full().children(items)),
+            )
+            .children(self.menu_of(ix, PaneMenu::Page).then(|| {
+                // Above the page as large as it gets.
+                let left = self.menu_page.1 - glass_left * zoom - PAGE_MENU_W / 2.0;
+                let left = left.clamp(0.0, (glass_w * zoom - PAGE_MENU_W).max(0.0));
+                let menu = self.page_menu_el(ix, cx).left(px(left)).bottom(z(height) + px(6.0));
+                gpui::deferred(menu)
+            }));
+        Some(strip.into_any_element())
+    }
+
+    /// `place` with a page of the book `book` in it, which goes there at a click.
+    fn strip_page(
+        &self,
+        place: gpui::Stateful<gpui::Div>,
+        ix: usize,
+        slot: &Slot,
+        (book, pages): (usize, &Arc<Vec<String>>),
+        origin_x: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (k, zoom) = (slot.k, slot.zoom);
+        let z = move |v: f32| px(v * zoom);
+        let image = self.page_thumbs.get(&self.lib.entries[book], &pages[k]);
+        let shape = image.map_or(PAGE_GUESS, |image| crate::render_images::size_of(image));
+        let (pw, ph) = whole_in(slot.side, shape);
+        let own = self.panes[ix].book.as_ref().map_or(k, |b| b.own_of_all(k));
+        let number = own + 1;
+        let skipped = self.skips(ix, own);
+        let pages = pages.clone();
+        place
+            .items_end()
+            .child(
+                div()
+                    .drawn_as(|| format!("strip-page-{k}"))
+                    .relative()
+                    .w(z(pw))
+                    .h(z(ph))
+                    .overflow_hidden()
+                    .rounded(px(theme::RADIUS / 2.0))
+                    .bg(gpui::rgb(0x3a3a40))
+                    .children(image.map(|image| img(image.clone()).size_full().rounded(px(theme::RADIUS / 2.0))))
+                    .when(skipped, |d| {
+                        d.child(
+                            div()
+                                .drawn_as(|| format!("strip-skipped-{k}"))
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme::RADIUS / 2.0))
+                                .bg(gpui::rgba(0x17171bcc))
+                                .child(icon(Icon::EyeOff, 18.0, gpui::rgba(0xffffffe0))),
+                        )
+                    })
+                    // An edge, as pages are mostly white and overlap.
+                    .child({
+                        let over = div().absolute().inset_0().rounded(px(theme::RADIUS / 2.0));
+                        if slot.on_screen {
+                            over.border_2().border_color(theme::accent())
+                        } else {
+                            over.border_1().border_color(gpui::rgba(0x00000060))
+                        }
+                    }),
+            )
+            .when(slot.pointed, |d| {
+                d.child(
                     div()
+                        .drawn_as(|| "strip-number".into())
                         .absolute()
-                        .left(z(4.0))
-                        .top(z(-top_room))
-                        .w(z(glass_w - 8.0))
-                        .h(z(height + top_room))
-                        .overflow_hidden()
-                        .child(div().relative().left(z(-4.0)).size_full().children(items)),
+                        .bottom(px(6.0))
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(theme::RADIUS / 2.0))
+                        .bg(gpui::rgba(0x000000b8))
+                        .text_size(px(12.0))
+                        .text_color(gpui::white())
+                        .child(number.to_string()),
                 )
-                .into_any_element()
-        })
+            })
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                // Another book may have opened between the drawing
+                // and the click.
+                let Some(reel) = this.reel(ix) else { return };
+                let same = reel.book.as_ref().is_some_and(|(_, now)| Arc::ptr_eq(now, &pages));
+                if same && !reel.on_screen.contains(&reel.flip(k)) {
+                    this.go_to_strip_page(ix, k, cx);
+                }
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.pane_menu = Some((ix, PaneMenu::Page));
+                    this.menu_page = (own, f32::from(ev.position.x) - origin_x);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// `place` with a file of the pane's list in it, which opens at a click.
+    fn strip_picture(
+        &self,
+        place: gpui::Stateful<gpui::Div>,
+        ix: usize,
+        slot: &Slot,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (k, zoom) = (slot.k, slot.zoom);
+        let z = move |v: f32| px(v * zoom);
+        let i = self.panes[ix].items[k];
+        // By file, as on the grid's tiles: a rescan can land between
+        // the drawing and the click.
+        let file: std::rc::Rc<std::path::Path> = self.lib.entries[i].path.as_path().into();
+        let thumb = self.viewer_thumbs().get(i).map(|image| {
+            let (iw, ih) = crate::render_images::size_of(image);
+            let fill = slot.side + 4.0 / slot.zoom;
+            let scale = (fill / iw).max(fill / ih);
+            img(image.clone()).w(z(iw * scale)).h(z(ih * scale)).flex_none()
+        });
+        place
+            .overflow_hidden()
+            .rounded(px(theme::RADIUS))
+            .bg(gpui::rgba(0xffffff18))
+            .when(slot.on_screen, |d| d.border_2().border_color(theme::accent()))
+            .children(thumb)
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                let Some(i) = this.lib.find(&file) else { return };
+                // `k` first: a list may hold a file twice.
+                let Some(items) = this.panes.get(ix).map(|p| &p.items) else { return };
+                let at = if items.get(k) == Some(&i) { Some(k) } else { items.iter().position(|&n| n == i) };
+                let Some(k) = at else { return };
+                if this.panes[ix].pos != k {
+                    // A jump by the user, like a key: shown at once, no fade.
+                    this.panes[ix].jump(k);
+                    this.load_current(ix, cx);
+                    this.note_opened(ix);
+                }
+            }))
     }
 }
 

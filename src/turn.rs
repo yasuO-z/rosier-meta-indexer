@@ -6,53 +6,59 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use crate::by_path::ByPath;
 use crate::pixels::Bgra;
 
-static TURNS: RwLock<Option<HashMap<PathBuf, u8>>> = RwLock::new(None);
+static TURNS: RwLock<Option<ByPath<u8>>> = RwLock::new(None);
 
 /// Quarter turns clockwise (0 to 3) the picture at `path` is shown with.
 pub fn of(path: &Path) -> u8 {
     TURNS.read().ok().and_then(|t| t.as_ref()?.get(path).copied()).unwrap_or(0)
 }
 
-/// Adds the turned pictures the library database has to those known.
-pub fn load(turns: HashMap<PathBuf, u8>) {
-    if let Ok(mut t) = TURNS.write() {
-        t.get_or_insert_with(HashMap::new).extend(turns);
-    }
+/// Takes the turns the library database had when it was read. One it does not
+/// have stays, as of a picture turned before the library was there to keep it.
+pub fn add_read(turns: HashMap<PathBuf, u8>) {
+    change(|t| t.add_read(turns));
+}
+
+/// See `ByPath::read_began`.
+pub fn read_began() -> bool {
+    change(ByPath::read_began).unwrap_or(false)
+}
+
+/// Forgets the turns of the pictures in the folder `dir`, which was added in
+/// private mode.
+pub fn forget_in(dir: &Path) {
+    change(|t| {
+        let there: Vec<PathBuf> = t.keys().filter(|p| p.starts_with(dir)).cloned().collect();
+        there.iter().for_each(|p| t.set(p, None));
+    });
 }
 
 /// Forgets the turn of the picture at `path` (a new file under its name).
 pub fn forget(path: &Path) {
-    if let Ok(mut t) = TURNS.write()
-        && let Some(map) = t.as_mut()
-    {
-        map.remove(path);
-    }
+    change(|t| t.set(path, None));
 }
 
 /// Moves the turn of the picture at `from` to `to` (renamed).
 pub fn rename(from: &Path, to: &Path) {
-    if let Ok(mut t) = TURNS.write()
-        && let Some(map) = t.as_mut()
-        && let Some(q) = map.remove(from)
-    {
-        map.insert(to.to_path_buf(), q);
-    }
+    change(|t| t.rename(from, to));
 }
 
 /// Turns the picture at `path` `quarters` more clockwise (3 for one back).
 /// Returns its new turn.
 pub fn turn(path: &Path, quarters: u8) -> u8 {
-    let Ok(mut t) = TURNS.write() else { return 0 };
-    let map = t.get_or_insert_with(HashMap::new);
-    let q = (map.get(path).copied().unwrap_or(0) + quarters) % 4;
-    if q == 0 {
-        map.remove(path);
-    } else {
-        map.insert(path.to_path_buf(), q);
-    }
-    q
+    change(|t| {
+        let q = (t.get(path).copied().unwrap_or(0) + quarters) % 4;
+        t.set(path, (q != 0).then_some(q));
+        q
+    })
+    .unwrap_or(0)
+}
+
+fn change<T>(f: impl FnOnce(&mut ByPath<u8>) -> T) -> Option<T> {
+    TURNS.write().ok().map(|mut t| f(t.get_or_insert_with(ByPath::default)))
 }
 
 /// `b` turned `q` quarters clockwise.

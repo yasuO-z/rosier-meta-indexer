@@ -417,8 +417,16 @@ mod tests {
     fn key_literals(prefixes: &std::collections::HashSet<String>) -> Vec<(String, String)> {
         let mut keys = Vec::new();
         for (file, text) in sources() {
+            // A quote written as a character opens no string.
+            let text = text.replace("'\"'", "");
             for lit in text.split('"').skip(1).step_by(2) {
-                if is_key(lit) && lit.split('.').next().is_some_and(|p| prefixes.contains(p)) {
+                // A file name in a test ("book.cbz") looks like a key.
+                let path = std::path::Path::new(lit);
+                let file_name = crate::media::kind_of(path).is_some() || lit.ends_with(".txt");
+                if !file_name
+                    && is_key(lit)
+                    && lit.split('.').next().is_some_and(|p| prefixes.contains(&p.replace('_', "-")))
+                {
                     keys.push((lit.to_string(), file.clone()));
                 }
             }
@@ -437,6 +445,26 @@ mod tests {
         missing.sort();
         missing.dedup();
         assert!(missing.is_empty(), "not in en.ftl: {missing:?}");
+    }
+
+    #[test]
+    fn the_code_uses_every_message() {
+        let en = messages(LANGS[0].2);
+        let prefixes = en.keys().filter_map(|k| k.split('-').next()).map(str::to_string).collect();
+        let mut all_prefixes: std::collections::HashSet<String> = prefixes;
+        for k in en.keys() {
+            if let Some((a, b)) = k.split_once('-').and_then(|(a, rest)| rest.split_once('-').map(|(b, _)| (a, b))) {
+                all_prefixes.insert(format!("{a}-{b}"));
+            }
+        }
+        let used: std::collections::HashSet<String> = key_literals(&all_prefixes).iter().map(|(k, _)| id(k)).collect();
+        let fork_kept = ["models-folders", "settings-support"];
+        let mut unused: Vec<_> = en
+            .keys()
+            .filter(|k| !used.contains(*k) && !fork_kept.contains(&k.as_str()) && !k.starts_with("support-"))
+            .collect();
+        unused.sort();
+        assert!(unused.is_empty(), "nothing uses {unused:?}");
     }
 
     #[test]

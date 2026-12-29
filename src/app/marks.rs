@@ -6,11 +6,14 @@ use std::path::PathBuf;
 
 use gpui::Context;
 
-use super::{Mark, NOTE_SHOWN, Rosier, Screen, now_secs};
+use super::{Mark, Rosier, Screen, now_secs};
 use crate::library::Scope;
 use crate::pane::PaneSource;
 use crate::render_images::drop_images;
 use crate::{db, i18n};
+
+/// How long until the saves that failed are tried again.
+const SAVE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the video pane `p` plays is still the file entry `i` lists, so where
 /// it is in it can be kept for that file.
@@ -48,8 +51,9 @@ pub(super) fn still_dropped(dropped: &mut HashMap<i64, f64>, id: Option<i64>, at
 /// Notes in `lib` where the video in pane `p` is now, `pos` of `dur` seconds
 /// in, and gives the item and place to save.
 ///
-/// None when nothing is to be saved. That is so while it is still where it was
-/// taken off Continue watching (`dropped`), while it reads 0 on its way to the
+/// None when nothing is to be saved. That is so while it stands where it was
+/// noted last (paused, as another rosier may have saved a later place since) or where it was
+/// taken off Continue watching (`dropped`) or left in private mode, while it reads 0 on its way to the
 /// point it resumes at (which must not wipe that point), and when the file was
 /// written over while the old one plays on (see `plays_listed`).
 pub(super) fn note_place(
@@ -61,6 +65,15 @@ pub(super) fn note_place(
 ) -> Option<(i64, db::Watch)> {
     let finished = p.video_finished(pos, dur);
     let i = p.current().filter(|&i| pos > 0.5 && !p.opened_private && plays_listed(lib, p, i))?;
+    // A seek settles some milliseconds from where it was sent.
+    if p.noted_place.is_some_and(|(at, was)| (at - pos).abs() < 0.1 && was == finished) {
+        return None;
+    }
+    p.noted_place = Some((pos, finished));
+    if p.quiet_at.is_some_and(|at| (at - pos).abs() < 1.0) {
+        return None;
+    }
+    p.quiet_at = None;
     if still_dropped(dropped, lib.entries.get(i).map(|e| e.id), pos) {
         return None;
     }
@@ -124,11 +137,17 @@ impl Rosier {
             return;
         }
         let now = now_secs();
-        for p in &mut self.panes {
-            let Some((pos, dur, _)) = p.video.as_ref().map(|v| v.status()) else { continue };
-            self.watch_unsaved.extend(note_place(&mut self.lib, &mut self.dropped_places, p, (pos, dur), now));
+        for ix in 0..self.panes.len() {
+            self.note_video_place(ix, now);
         }
         self.note_book_pages(now);
+    }
+
+    /// Takes note of where the video in pane `ix` is now.
+    pub(crate) fn note_video_place(&mut self, ix: usize, now: i64) {
+        let Some(p) = self.panes.get_mut(ix).filter(|_| !self.private) else { return };
+        let Some((pos, dur, _)) = p.video.as_ref().map(|v| v.status()) else { return };
+        self.watch_unsaved.extend(note_place(&mut self.lib, &mut self.dropped_places, p, (pos, dur), now));
     }
 
     /// Takes note of the page each open book is at, to open it there next time.
@@ -143,16 +162,16 @@ impl Rosier {
         let mut noted = false;
         for ix in 0..self.panes.len() {
             let p = &self.panes[ix];
-            let (Some((b, pages)), Some(l)) = (&p.book, p.layout) else { continue };
+            let (Some(book), Some(l)) = (&p.book, p.layout) else { continue };
             if !p.resumed || p.opened_private {
                 continue;
             }
-            let (b, n, page) = (*b, pages.len(), p.page);
+            let (b, n, page) = (book.entry, book.len(), p.page);
             // In vertical scroll a book is read through when its column is
             // scrolled to the end: that can leave a row before the last at
             // the top, and a last page several screens tall at the top is
             // not read yet. In the book's own page numbers (see
-            // Pane::page_orig). Otherwise it is decided on the pages shown:
+            // OpenBook). Otherwise it is decided on the pages shown:
             // on the first half of a wide last page, the book's last page is
             // not read yet though it is the page shown.
             let read = if l.vertical { self.strip_at_end(ix) } else { page >= book_last(l, n, &self.alone(ix)) };
@@ -161,7 +180,7 @@ impl Rosier {
                 continue;
             }
             self.panes[ix].end_seen &= read;
-            let finished = read && !self.panes[ix].end_seen && self.panes[ix].error.is_none();
+            let finished = read && !self.panes[ix].end_seen && self.last_page_shows(ix);
             let last = if read { page } else { usize::MAX };
             if self.panes[ix].noted_page.replace((page, read, finished)) == Some((page, read, finished)) {
                 continue;
@@ -172,6 +191,20 @@ impl Rosier {
             }
         }
         noted
+    }
+
+    /// Whether the last pages of the book in pane `ix`, which it is at, are on
+    /// screen, all of them. One that cannot be read is not.
+    fn last_page_shows(&self, ix: usize) -> bool {
+        let p = &self.panes[ix];
+        if p.layout.is_some_and(|l| l.vertical) {
+            let last = p.book.as_ref().and_then(|b| {
+                let page = b.own_pages().get(b.own_page(b.len().checked_sub(1)?))?;
+                Some(self.lib.path(b.entry)?.join(page))
+            });
+            return last.is_some_and(|last| p.strip.iter().any(|s| s.path == last));
+        }
+        p.on_screen() && p.error.is_none() && !p.page_missing
     }
 
     pub(crate) fn set_rating(&mut self, i: usize, stars: u8, cx: &mut Context<Self>) {
@@ -204,6 +237,10 @@ impl Rosier {
         else {
             return;
         };
+        // Nothing was dragged yet, and any loop looks like the whole of it.
+        if p.video_length() <= 0.0 {
+            return;
+        }
         let ab = p.ab_marks().filter(|&ab| !p.is_whole(ab));
         if let Some(id) = self.lib.set_loop(i, ab) {
             self.save(Mark::Loop(id, ab));
@@ -216,7 +253,9 @@ impl Rosier {
     /// None while the item stepped to has not shown yet. A key pressed then
     /// would mark a file not seen.
     pub(crate) fn mark_target(&self, ix: usize) -> Option<usize> {
-        self.mark_ready(ix).then(|| self.panes.get(ix)?.current()).flatten()
+        // Of a pair whose first picture cannot be read, only the other shows.
+        let seen = |p: &&crate::pane::Pane| p.book.is_some() || !p.first_missing;
+        self.mark_ready(ix).then(|| self.panes.get(ix).filter(seen)?.current()).flatten()
     }
 
     /// Starts the one writer of what the user marks or sets: stars, favorites,
@@ -225,85 +264,52 @@ impl Rosier {
     ///
     /// It saves them one after another in the order they were made, so a quick
     /// change of mind ends with the last one saved. A save that fails says so
-    /// in the status bar instead of going unnoticed.
-    pub(super) fn start_marks(db_path: PathBuf, cx: &mut Context<Self>) -> async_channel::Sender<Mark> {
-        let (tx, rx) = async_channel::unbounded::<Mark>();
+    /// in the status bar instead of going unnoticed, and is tried again while the
+    /// database is only out of reach (see `Writer`).
+    pub(super) fn start_marks(
+        db_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Sender<(Mark, Option<PathBuf>)> {
+        let (tx, rx) = async_channel::unbounded::<(Mark, Option<PathBuf>)>();
         let (err_tx, err_rx) = async_channel::unbounded::<String>();
         let (tag_id_tx, tag_id_rx) = async_channel::unbounded::<(i64, i64)>();
         let (query_id_tx, query_id_rx) = async_channel::unbounded::<(i64, i64)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let timer = cx.background_executor().clone();
+        // Not another sender to keep the channel open.
+        let again = tx.downgrade();
         cx.background_executor()
             .spawn(async move {
                 let _done = done_tx;
-                let mut conn: Option<rusqlite::Connection> = None;
-                let mut tag_remap: HashMap<i64, i64> = HashMap::new();
-                let mut query_remap: HashMap<i64, i64> = HashMap::new();
-                while let Ok(mark) = rx.recv().await {
-                    let saved = (|| -> anyhow::Result<()> {
-                        if conn.is_none() {
-                            conn = Some(db::open(&db_path)?);
+                let mut writer = super::writer::Writer::new(db_path).with_remaps(tag_id_tx, query_id_tx);
+                let mut asked = false;
+                while let Ok(given) = rx.recv().await {
+                    let by_itself = matches!(given.0, Mark::Again);
+                    asked &= !by_itself;
+                    writer.give(given);
+                    for wrong in writer.save() {
+                        // Said when something is given, not at every try after.
+                        if !by_itself {
+                            // Also on stderr: a save made while quitting has no
+                            // status bar left to show it.
+                            eprintln!("saving to the library failed: {wrong}");
+                            let _ = err_tx.send(wrong).await;
                         }
-                        let c = conn.as_ref().expect("opened above");
-                        let resolve = |tid: i64| tag_remap.get(&tid).copied().unwrap_or(tid);
-                        let resolve_q = |qid: i64| query_remap.get(&qid).copied().unwrap_or(qid);
-                        match mark {
-                            Mark::Rating(id, stars) => db::set_rating(c, id, stars),
-                            Mark::Favorite(id, on) => db::set_favorite(c, id, on),
-                            Mark::Hidden(id, on) => db::set_hidden_item(c, id, on),
-                            Mark::Nsfw(id, state) => db::set_nsfw(c, id, state),
-                            Mark::AutoNsfw(id, on) => db::set_auto_nsfw(c, id, on).map(|_| ()),
-                            Mark::TagCreate { temp_id, name, items } => {
-                                let tag = db::ensure_tag(c, &name)?;
-                                tag_remap.insert(temp_id, tag.id);
-                                for item_id in items {
-                                    if crate::library::kept(item_id) {
-                                        db::add_item_tag(c, item_id, tag.id)?;
-                                    }
+                    }
+                    if writer.owes() && !asked {
+                        asked = true;
+                        let (again, wait) = (again.clone(), timer.timer(SAVE_AGAIN));
+                        timer
+                            .spawn(async move {
+                                wait.await;
+                                if let Some(tx) = again.upgrade() {
+                                    let _ = tx.try_send((Mark::Again, None));
                                 }
-                                let _ = tag_id_tx.try_send((temp_id, tag.id));
-                                Ok(())
-                            }
-                            Mark::TagRename(tid, name) => db::rename_tag(c, resolve(tid), &name),
-                            Mark::TagDelete(tid) => db::delete_tag(c, resolve(tid)),
-                            Mark::TagAdd(item_id, tid) => db::add_item_tag(c, item_id, resolve(tid)),
-                            Mark::TagRemove(item_id, tid) => db::remove_item_tag(c, item_id, resolve(tid)),
-                            Mark::SavedQueryUpsert { temp_id, name, query_json, created, modified } => {
-                                let stored = db::upsert_saved_query(c, &name, &query_json, created, modified)?;
-                                if let Some(tid) = temp_id {
-                                    query_remap.insert(tid, stored.id);
-                                    let _ = query_id_tx.try_send((tid, stored.id));
-                                }
-                                Ok(())
-                            }
-                            Mark::SavedQueryRename(qid, name, modified) => {
-                                db::rename_saved_query(c, resolve_q(qid), &name, modified)
-                            }
-                            Mark::SavedQueryDelete(qid) => db::delete_saved_query(c, resolve_q(qid)),
-                            Mark::Watch(id, w) => db::set_position(c, id, &w),
-                            Mark::Heat(id, bins) => db::set_heat(c, id, &bins),
-                            Mark::Loop(id, ab) => db::set_loop(c, id, ab),
-                            Mark::Turn(path, q) => db::set_turn(c, &path, q),
-                            Mark::Bookmarks(path, changes) => {
-                                changes.into_iter().try_for_each(|(k, on)| db::set_bookmark(c, &path, k, on))
-                            }
-                            Mark::Shift(path, shift) => db::set_shift(c, &path, &shift),
-                            Mark::Layout(path, bits) => db::set_layout(c, &path, bits),
-                            Mark::Crop(path, crop) => db::set_crop(c, &path, crop),
-                            Mark::Recent(path, at) => db::set_recent(c, &path, at),
-                            Mark::ForgetPrivate(dirs) => dirs.iter().try_for_each(|d| db::forget_private_source(c, d)),
-                            Mark::ForgetPrompts => db::forget_prompts(c),
-                        }
-                    })();
-                    if let Err(e) = saved {
-                        // Also on stderr: a save made while quitting has no
-                        // status bar left to show it.
-                        eprintln!("saving to the library failed: {e:#}");
-                        // Opened again for the next one: the database may
-                        // have been busy, or moved.
-                        conn = None;
-                        let _ = err_tx.send(format!("{e:#}")).await;
+                            })
+                            .detach();
                     }
                 }
+                writer.save();
             })
             .detach();
         cx.spawn(async move |this, cx| {
@@ -349,38 +355,15 @@ impl Rosier {
         // at most, for a database another program keeps busy). Registered
         // after the one above, so it runs after it; and on the app, not the
         // view, so it runs even when the view is gone.
-        // (Not in tests: their background tasks only run between steps.)
-        let marks = tx.clone();
-        #[cfg(not(test))]
-        {
-            let app: &mut gpui::App = cx;
-            app.on_app_quit(move |_| {
-                marks.close();
-                let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
-                async {}
-            })
-            .detach();
-        }
-        #[cfg(test)]
-        let _ = (marks, done_rx);
+        super::wait_at_quit(tx.clone(), done_rx, cx);
         tx
     }
 
     /// Says that a save failed, in the library's status bar and over the
     /// viewer.
     pub(super) fn save_failed(&mut self, note: String, cx: &mut Context<Self>) {
-        self.save_error = Some(note.clone());
-        self.flash_note(note.clone(), cx);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTE_SHOWN).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.save_error.as_ref() == Some(&note) {
-                    this.save_error = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.show_a_while(|r| &mut r.save_error, note.clone(), cx);
+        self.flash_note(note, cx);
     }
 
     /// Saves `mark`, unless it is about a file or folder only looked at
@@ -392,15 +375,8 @@ impl Rosier {
             let visited = self.lib.find(p).is_some_and(|i| !crate::library::kept(self.lib.entries[i].id));
             !visited && self.lib.sources.iter().any(|s| p.starts_with(&s.path))
         };
+        let id = mark.id();
         let keep = match &mark {
-            Mark::Rating(id, _)
-            | Mark::Favorite(id, _)
-            | Mark::Hidden(id, _)
-            | Mark::Nsfw(id, _)
-            | Mark::AutoNsfw(id, _)
-            | Mark::Watch(id, _)
-            | Mark::Heat(id, _)
-            | Mark::Loop(id, _) => crate::library::kept(*id),
             Mark::TagAdd(id, _) | Mark::TagRemove(id, _) => crate::library::kept(*id) && !self.private,
             Mark::TagCreate { .. }
             | Mark::TagRename(..)
@@ -408,17 +384,26 @@ impl Rosier {
             | Mark::SavedQueryUpsert { .. }
             | Mark::SavedQueryRename(..)
             | Mark::SavedQueryDelete(..) => !self.private,
+            _ if id.is_some() => id.is_some_and(crate::library::kept),
             Mark::Turn(p, _)
             | Mark::Bookmarks(p, _)
-            | Mark::Shift(p, _)
+            | Mark::Shift(p, ..)
             | Mark::Layout(p, _)
             | Mark::Crop(p, _)
             | Mark::Recent(p, _) => held(p),
-            Mark::ForgetPrivate(_) | Mark::ForgetPrompts => true,
+            _ => true,
         };
         if keep {
-            let _ = self.marks.try_send(mark);
+            let file = id.and_then(|id| self.lib.path_of(id)).map(PathBuf::from);
+            let _ = self.marks.try_send((mark, file));
         }
+    }
+
+    /// Tells once all given to be saved until now is.
+    pub(crate) fn saved(&self) -> async_channel::Receiver<()> {
+        let (tell, told) = async_channel::bounded(1);
+        self.save(Mark::Saved(tell));
+        told
     }
 
     pub(crate) fn toggle_favorite(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -436,8 +421,10 @@ impl Rosier {
             self.recompute_keeping_place();
         }
         self.narrowed_stale = true;
+        let entry_kind = self.lib.entries.get(i).map(|e| e.kind);
+        let joins = |p: &crate::pane::Pane| entry_kind.is_some_and(|kind| p.kinds.takes(kind));
         if on && crate::library::kept(id) {
-            for aside in self.set_aside.values_mut() {
+            for aside in self.set_aside.values_mut().filter(|a| joins(&a.pane)) {
                 aside.made_favorite(i);
             }
         }
@@ -452,14 +439,31 @@ impl Rosier {
                     let mut keep: Vec<usize> =
                         pane.items.iter().copied().filter(|&k| self.lib.is_favorite(k)).collect();
                     // Not a file only looked at, which the favorites leave out.
-                    if on && crate::library::kept(id) && !keep.contains(&i) {
+                    if on && crate::library::kept(id) && joins(pane) && !keep.contains(&i) {
                         keep.push(i);
                     }
                     keep
                 });
-                if self.refresh_pane_items(ix, cur, None, kept) {
+                let pane = &self.panes[ix];
+                let way_back = pane.unshuffled.clone();
+                let random = way_back.as_ref().filter(|_| !pane.listed).map(|_| pane.items.clone());
+                let same = self.panes[ix].items.iter().map(|&i| (i, i)).collect();
+                let pair = self.pair_shown(ix);
+                if self.refresh_pane_items(ix, cur, None, kept, &same) {
                     self.panes[ix].shown = None;
                     self.load_current(ix, cx);
+                } else {
+                    self.pair_again(ix, pair, cx);
+                }
+                // Read as pages in a random order, it keeps that and the way back.
+                if let Some(order) = random {
+                    self.panes[ix].keep_order(&order);
+                }
+                if let Some(mut order) = way_back {
+                    order.extend(
+                        self.panes[ix].items.iter().filter(|k| !order.contains(k)).copied().collect::<Vec<_>>(),
+                    );
+                    self.panes[ix].set_unshuffled(order);
                 }
                 // The last favorite taken out: nothing is left to show, and
                 // its picture does not stay on as if still listed.
@@ -479,6 +483,12 @@ impl Rosier {
     pub(crate) fn toggle_hidden(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some((id, on)) = self.lib.toggle_hidden(i) else { return };
         self.save(Mark::Hidden(id, on));
+        // A pane it was asked for in while hidden has it as any other now.
+        let path = self.lib.path(i).filter(|_| crate::library::kept(id));
+        let panes = self.panes.iter_mut().chain(self.set_aside.values_mut().map(|a| &mut a.pane));
+        for p in panes.filter(|p| path.is_some() && p.asked.as_deref() == path) {
+            p.asked = None;
+        }
         for raw in self.raws_with(i) {
             if self.lib.is_hidden(raw) != on
                 && let Some((raw, on)) = self.lib.toggle_hidden(raw)
@@ -514,13 +524,17 @@ impl Rosier {
     pub(crate) fn drop_from_continue(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some((id, w)) = self.lib.forget_place(i) else { return };
         self.watch_unsaved.remove(&id);
-        // Where a pane holding it stands, so that place is not noted again.
-        let video = self.panes.iter().filter(|p| p.current() == Some(i)).find_map(|p| p.video.as_ref());
-        let book = self.panes.iter().find(|p| p.book.as_ref().is_some_and(|(b, _)| *b == i));
-        if let Some(v) = video {
-            self.dropped_places.insert(id, v.status().0);
-        } else if let Some(p) = book {
+        self.narrowed_stale = true;
+        // Where the panes holding it stand, so none of those places is noted again.
+        for p in self.panes.iter_mut().filter(|p| p.current() == Some(i)) {
+            p.quiet_at = p.video.as_ref().map(|v| v.status().0);
+        }
+        let book = self.panes.iter().find(|p| p.book.as_ref().is_some_and(|b| b.entry == i));
+        if let Some(p) = book {
             self.dropped_places.insert(id, p.orig_page(p.page) as f64);
+        }
+        for aside in self.set_aside.values_mut() {
+            aside.dropped(i);
         }
         self.save(Mark::Watch(id, w));
         if self.scope == Scope::Continue {
@@ -534,13 +548,15 @@ impl Rosier {
     /// there, or it is opened again.
     pub(crate) fn unfinish(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some((id, w)) = self.lib.unfinish(i) else { return };
-        self.watch_unsaved.remove(&id);
+        // Only a place not saved yet. Another rosier may have saved a later one.
+        let place = self.watch_unsaved.remove(&id).map(|_| Mark::Watch(id, w));
+        self.narrowed_stale = true;
         for p in
-            self.panes.iter_mut().filter(|p| p.current() == Some(i) || p.book.as_ref().is_some_and(|(b, _)| *b == i))
+            self.panes.iter_mut().filter(|p| p.current() == Some(i) || p.book.as_ref().is_some_and(|b| b.entry == i))
         {
             p.end_seen = true;
         }
-        self.save(Mark::Watch(id, w));
+        place.into_iter().chain([Mark::Unfinished(id)]).for_each(|mark| self.save(mark));
         if self.scope == Scope::Unfinished {
             self.reshow();
         }
@@ -555,8 +571,15 @@ impl Rosier {
         cx: &mut Context<Self>,
     ) {
         let db_path = self.db_path.clone();
+        // After the marks made before it. Saved later, one would be back for a
+        // folder that was taken out.
+        let saved = self.saved();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { change(&db::open(&db_path)?) }).await;
+            let change = async move {
+                let _ = saved.recv().await;
+                change(&db::open(&db_path)?)
+            };
+            let res = cx.background_executor().spawn(change).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(told) => done(this, told),

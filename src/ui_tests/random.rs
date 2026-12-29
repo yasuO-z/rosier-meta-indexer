@@ -7,7 +7,8 @@
 use super::*;
 use crate::library::PaneSource;
 use crate::media::Kind;
-use crate::pane::Rng;
+use crate::queue::Rng;
+use crate::session::Session;
 
 const KEYS: [&str; 67] = [
     "delete",
@@ -107,8 +108,12 @@ fn check(r: &Rosier) {
         // source until the rescan that follows.
         let told = p.source.is_some() && p.error.is_some();
         assert!(told || p.source.is_some() != p.items.is_empty(), "pane {ix} has a source or files, not both");
+        // One no scan lists is there only when asked for.
+        let asked = |f: &Path| p.given || p.asked.as_deref() == Some(f);
+        let dotted = p.items.iter().filter_map(|&i| r.lib.path(i)).find(|f| crate::media::dot_name(f) && !asked(f));
+        assert!(dotted.is_none(), "pane {ix} lists {dotted:?}");
         assert!(p.shown.is_none_or(|i| i < files), "pane {ix} shows a file past the library's");
-        assert!(p.book.as_ref().is_none_or(|(b, _)| Some(*b) == p.current()), "pane {ix} is in another file's book");
+        assert!(p.book.as_ref().is_none_or(|b| Some(b.entry) == p.current()), "pane {ix} is in another file's book");
         if p.source == Some(PaneSource::Favorites) {
             assert!(p.items.iter().all(|&i| r.lib.is_favorite(i)), "pane {ix} keeps a file that is no favorite");
         }
@@ -131,10 +136,355 @@ fn check(r: &Rosier) {
     assert!(r.shown.iter().all(|&i| i < files), "the grid lists a file past the library's");
 }
 
+/// A picture as four by four means of its colors, whatever its size.
+fn colors(px: &[u8], w: usize, h: usize) -> Vec<[u32; 3]> {
+    let (cols, rows) = (w.min(4), h.min(4));
+    let cell = |c: usize, r: usize| {
+        let (xs, ys) = (c * w / cols..(c + 1) * w / cols, r * h / rows..(r + 1) * h / rows);
+        let n = (xs.len() * ys.len()) as u32;
+        let mut sum = [0u32; 3];
+        for y in ys {
+            for x in xs.clone() {
+                (0..3).for_each(|k| sum[k] += u32::from(px[(y * w + x) * 4 + k]));
+            }
+        }
+        sum.map(|s| s / n)
+    };
+    (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r))).map(|(c, r)| cell(c, r)).collect()
+}
+
+/// Checks that each pane has the picture of the file it is on, and in a book
+/// that of its page, or of both side by side. A column and a video are left out.
+fn right_pictures(h: &mut Harness) {
+    let ready = |r: &Rosier, ix: usize| {
+        let p = &r.panes[ix];
+        p.current().is_none() || p.on_screen() || p.layout.is_some_and(|l| l.vertical)
+    };
+    let settled = |r: &Rosier| (0..r.panes.len()).all(|ix| ready(r, ix)) && !r.indexing;
+    if h.read(|r| r.screen != Screen::Split) {
+        return;
+    }
+    if h.wait_for(|r| settled(r).then_some(())).is_none() {
+        let waits = h.read(|r| (0..r.panes.len()).filter(|&ix| !ready(r, ix)).collect::<Vec<_>>());
+        panic!("panes {waits:?} go on loading, reading the library: {}", h.read(|r| r.indexing));
+    }
+    let shown = h.read(|r| {
+        let one = |ix: usize| {
+            let p = &r.panes[ix];
+            let e = r.lib.entries.get(p.current()?)?;
+            let whole = p.video.is_none() && p.error.is_none() && p.sphere.is_none() && !p.partial;
+            let plain = p.layout.is_none_or(|l| !l.vertical) && p.fade_from.is_none();
+            let here = |e: &crate::media::Entry| {
+                std::fs::metadata(&e.path).is_ok_and(|m| {
+                    crate::media::entry(e.path.clone(), || Some(m)).is_some_and(|now| now.same_version(e))
+                })
+            };
+            if !whole || !plain || !here(e) || (p.book.is_none() && p.shown != p.current()) {
+                return None;
+            }
+            let (pages, rtl) = match (r.book_view(ix), &p.book) {
+                (Some(view), _) => view,
+                (None, Some(b)) => (vec![crate::book::page_entry(e, b.pages().get(p.page)?)], false),
+                _ if e.kind == Kind::Image => (vec![e.clone()], false),
+                _ => return None,
+            };
+            if p.book.is_none() && !pages.iter().all(here) {
+                return None;
+            }
+            let crop = r.crops(ix) && r.book_view(ix).is_some();
+            Some((pages, rtl, crop, p.frame_long, p.frame.clone()?))
+        };
+        (0..r.panes.len()).map(one).collect::<Vec<_>>()
+    });
+    right_columns(h);
+    for (ix, (pages, rtl, crop, long, frame)) in shown.into_iter().enumerate().filter_map(|(ix, s)| Some((ix, s?))) {
+        let Ok(read) = crate::viewer::decode::decode_pages(&pages, rtl, long, crop) else { continue };
+        let of = |frame: &gpui::RenderImage| {
+            let size = frame.size(0);
+            colors(frame.as_bytes(0).unwrap(), i32::from(size.width) as usize, i32::from(size.height) as usize)
+        };
+        let (want, now) = (of(&read.image), of(&frame));
+        let names: Vec<_> = pages.iter().map(|e| e.path.display().to_string()).collect();
+        let near = |(a, b): (&[u32; 3], &[u32; 3])| (0..3).all(|k| a[k].abs_diff(b[k]) < 24);
+        let same = now.len() == want.len() && now.iter().zip(&want).all(near);
+        if std::env::var_os("ROSIER_RANDOM_SHOW").is_some() {
+            println!("compared {names:?}");
+        }
+        assert!(same, "pane {ix} shows another picture than {names:?}: {now:?}, not {want:?}");
+    }
+}
+
+/// Checks that a column has every page it wants, each as its file is now.
+fn right_columns(h: &mut Harness) {
+    let lacks = |r: &Rosier, ix: usize| -> Vec<PathBuf> {
+        let p = &r.panes[ix];
+        let there = |path: &Path| p.strip.iter().any(|s| s.path == path) || p.strip_failed.iter().any(|f| f == path);
+        let want = r.strip_wanted(ix).filter(|_| p.error.is_none()).unwrap_or_default();
+        want.into_iter().filter(|(e, _)| e.kind == Kind::Image && !there(&e.path)).map(|(e, _)| e.path).collect()
+    };
+    if h.wait_for(|r| (0..r.panes.len()).all(|ix| lacks(r, ix).is_empty()).then_some(())).is_none() {
+        panic!("a column lacks {:?}", h.read(|r| (0..r.panes.len()).map(|ix| lacks(r, ix)).collect::<Vec<_>>()));
+    }
+    let pages = h.read(|r| {
+        let mut pages = Vec::new();
+        for ix in 0..r.panes.len() {
+            for (e, _) in r.strip_wanted(ix).unwrap_or_default() {
+                let file =
+                    r.panes[ix].current().and_then(|i| r.lib.entries.get(i)).filter(|_| r.panes[ix].book.is_some());
+                let file = file.unwrap_or(&e);
+                let now = crate::media::entry(file.path.clone(), || std::fs::metadata(&file.path).ok());
+                if now.is_some_and(|now| now.same_version(file))
+                    && let Some(s) = r.panes[ix].strip.iter().find(|s| s.path == e.path)
+                {
+                    pages.push((ix, e, s.long, s.image.clone()));
+                }
+            }
+        }
+        pages
+    });
+    for (ix, e, long, image) in pages {
+        let Ok(d) = crate::thumb::decode_image(&e, long) else { continue };
+        let want = colors(&d.image.pixels, d.image.width as usize, d.image.height as usize);
+        let size = image.size(0);
+        let now = colors(image.as_bytes(0).unwrap(), i32::from(size.width) as usize, i32::from(size.height) as usize);
+        let near = |(a, b): (&[u32; 3], &[u32; 3])| (0..3).all(|k| a[k].abs_diff(b[k]) < 24);
+        let same = now.len() == want.len() && now.iter().zip(&want).all(near);
+        assert!(same, "the column of pane {ix} has another picture than {}: {now:?}, not {want:?}", e.path.display());
+    }
+}
+
+/// What a walk did that later steps need to know.
+#[derive(Default)]
+struct Done {
+    /// How many files and folders it made.
+    made: usize,
+    away: Vec<Away>,
+    /// Private since the last start, or with one book in two panes. The page a
+    /// book was turned to is not noted then, or is that of the other pane.
+    pages_unsure: bool,
+}
+
+/// A file taken out of the library's folders for a while.
+struct Away {
+    was: PathBuf,
+    kept_at: PathBuf,
+    favorite: bool,
+    stars: u8,
+}
+
+/// See `Done::pages_unsure`.
+fn unsure(r: &Rosier) -> bool {
+    let mut books = r.panes.iter().filter(|p| p.book.is_some()).filter_map(|p| p.current()).collect::<Vec<_>>();
+    let open = books.len();
+    books.sort_unstable();
+    books.dedup();
+    r.private || books.len() < open
+}
+
+/// What a pane shows, as the user sees it.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    file: PathBuf,
+    /// The page of a book, left out for one read to its end, which starts over.
+    page: Option<usize>,
+    /// The files its pane goes through.
+    list: Vec<PathBuf>,
+    /// The one after it, for a video that plays and can end as rosier quits.
+    next: Option<PathBuf>,
+}
+
+/// What must be the same after quitting and starting again.
+#[derive(Debug, PartialEq)]
+struct Kept {
+    panes: usize,
+    focused: usize,
+    /// None for a pane whose file the next start need not show.
+    shown: Vec<Option<Shown>>,
+    side_by_side: bool,
+    in_sync: bool,
+    /// The library's view and the settings, with no pane.
+    rest: Session,
+}
+
+fn stars_of(r: &Rosier, i: usize) -> u8 {
+    r.lib.entries.get(i).and_then(|e| r.lib.ratings.get(&e.id)).copied().unwrap_or(0)
+}
+
+/// What is kept of the library's view and the settings.
+fn view_of(r: &Rosier) -> Session {
+    let s = r.session();
+    // A folder that went meanwhile is not gone back to.
+    let scope = match s.scope {
+        Scope::Folder(_) => Scope::All,
+        scope => scope,
+    };
+    // Kept as whole numbers.
+    let (tile_size, sidebar_w) = (s.tile_size.round(), s.sidebar_w.round());
+    Session {
+        scope,
+        tile_size,
+        sidebar_w,
+        split: 1,
+        split_side: false,
+        in_player: false,
+        focused: 0,
+        panes: Vec::new(),
+        ..s
+    }
+}
+
+/// The files pane `p` goes through, in its order.
+fn listed(r: &Rosier, p: &crate::pane::Pane) -> Vec<PathBuf> {
+    p.items.iter().filter_map(|&i| r.lib.path(i)).map(Path::to_path_buf).collect()
+}
+
+/// What the next start must show. None in private mode, which leaves the
+/// session as it was before.
+fn kept(r: &Rosier, pages: bool) -> Option<Kept> {
+    if r.private || r.screen == Screen::Onboarding {
+        return None;
+    }
+    let shown = |p: &crate::pane::Pane| {
+        let i = p.current()?;
+        let file = r.lib.path(i)?.to_path_buf();
+        let comes = !p.opened_private && !r.looking_at(p) && p.error.is_none() && file.exists() && !r.lib.is_hidden(i);
+        let page = p.book.as_ref().filter(|b| pages && p.page + 2 < b.len()).map(|_| p.page);
+        // Near its end a column of pictures starts at the one its last screen
+        // begins with.
+        let column = p.book.is_none() && p.layout.is_some_and(|l| l.vertical);
+        let list = listed(r, p);
+        let plays = !p.paused && !p.repeat_one && r.lib.entries[i].kind == Kind::Video;
+        let next = plays.then(|| list.iter().skip_while(|f| **f != file).nth(1).or(list.first()).cloned()).flatten();
+        (comes && !column).then_some(Shown { file, page, list, next })
+    };
+    Some(Kept {
+        panes: r.panes.len(),
+        focused: r.focused,
+        shown: r.panes.iter().map(shown).collect(),
+        side_by_side: r.split_side,
+        in_sync: r.sync_settings,
+        rest: view_of(r),
+    })
+}
+
+/// Whether pane `ix` is on a book with another one of its folder in the list.
+fn in_a_series(r: &Rosier, ix: usize) -> bool {
+    let p = &r.panes[ix];
+    let folder = |i: usize| r.lib.path(i).and_then(Path::parent);
+    let book = |i: &usize| r.lib.entries[*i].kind == Kind::Book;
+    p.current().filter(book).is_some_and(|on| p.items.iter().any(|&i| i != on && book(&i) && folder(i) == folder(on)))
+}
+
+/// Quits and starts again, and checks that what was on screen is back.
+fn restart(mut h: Harness, cx: &mut TestAppContext, pages: bool) -> Harness {
+    // A file deleted just before is found gone first.
+    h.wait_for(|r| (!r.indexing).then_some(()));
+    // Saved as the app does when it quits, and looked at in the same moment.
+    let (looked, before) = h.update(|r, _| {
+        r.save_video_places();
+        r.save_session();
+        (r.panes.iter().any(|p| r.looking_at(p)), kept(r, pages))
+    });
+    let mut h = h.restart(cx);
+    h.update(|r, _| r.hold_glides = true);
+    // Nothing is saved before the library is read.
+    h.wait_for(|r| (!r.indexing && r.loaded).then_some(()));
+    let Some(before) = before else { return h };
+    let browse = h.read(|r| r.screen == Screen::Browse);
+    // A book opens with its pane, which waits in the library.
+    if browse && before.shown.iter().flatten().any(|s| s.page.is_some()) {
+        h.update(|r, cx| r.go_split(cx));
+    }
+    let same = |r: &Rosier| {
+        let file = |ix: usize| r.panes.get(ix).and_then(|p| r.lib.path(p.current()?)).map(Path::to_path_buf);
+        let page = |ix: usize| r.panes.get(ix).filter(|p| p.book.is_some()).map(|p| p.page);
+        // Pictures side by side come back on the first of the two, or in the pair
+        // next to that when a file new to the folder moved the pairs along.
+        let beside = |ix: usize, s: &Shown| {
+            let p = r.panes.get(ix).filter(|p| p.book.is_none() && p.layout.is_some_and(|l| l.spread));
+            p.is_some_and(|p| {
+                let near =
+                    p.items.iter().enumerate().filter(|(at, _)| (p.pos.saturating_sub(2)..p.pos + 4).contains(at));
+                r.book_view(ix).is_some_and(|(two, _)| two.iter().any(|e| e.path == s.file))
+                    || listed(r, p) != s.list && near.filter_map(|(_, &i)| r.lib.path(i)).any(|f| f == s.file)
+            })
+        };
+        // A RAW file is under its JPEG then, if that came since it was opened.
+        let its_jpeg = |ix: usize, raw: &Path| {
+            let raw = r.lib.find(raw).filter(|_| r.settings.raw_with_jpeg);
+            raw.and_then(|i| r.lib.jpeg_beside(i)).is_some_and(|jpeg| r.panes[ix].current() == Some(jpeg))
+        };
+        let shown = |(ix, s): (usize, &Option<Shown>)| {
+            s.as_ref().is_none_or(|s| {
+                (file(ix).as_ref() == Some(&s.file)
+                    || s.next.is_some() && file(ix) == s.next
+                    || beside(ix, s)
+                    || its_jpeg(ix, &s.file))
+                    && (s.page.is_none() || page(ix) == s.page)
+            })
+        };
+        r.panes.len() == before.panes
+            && (looked || r.focused == before.focused)
+            && r.sync_settings == before.in_sync
+            && view_of(r) == before.rest
+            && (looked || r.split_side == before.side_by_side)
+            && before.shown.iter().enumerate().all(shown)
+    };
+    if h.wait_for(|r| same(r).then_some(())).is_none() {
+        let now = h.read(|r| kept(r, pages));
+        let session = std::fs::read_to_string(crate::session::file(&h.read(|r| r.db_path.clone())));
+        panic!("started again it shows\n{now:#?}\nand before it was\n{before:#?}\n{session:?}");
+    }
+    h
+}
+
 /// Takes a random step and returns what it was.
-fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
+fn step(h: &mut Harness, rng: &mut Rng, done: &mut Done) -> String {
+    let Done { made, away, .. } = done;
     let src = h._dir.0.join("Pictures");
-    match rng.below(64) {
+    match rng.below(96) {
+        78..=95 => {
+            // Presses, on what is there to be pressed or anywhere.
+            use gpui::{MouseButton, MouseDownEvent, MouseUpEvent};
+            if h.read(|r| r.screen == Screen::Onboarding) {
+                return "no presses on the first screen".into();
+            }
+            let window = h.cx.update(|window, _| window.viewport_size());
+            let mut spot = || {
+                let things = crate::ui::drawn();
+                let part = |rng: &mut Rng| (1 + rng.below(98)) as f32 / 100.0;
+                if things.is_empty() || rng.below(3) == 0 {
+                    return (String::new(), point(window.width * part(rng), window.height * part(rng)));
+                }
+                let (name, b) = things[rng.below(things.len())].clone();
+                (name, point(b.left() + b.size.width * part(rng), b.top() + b.size.height * part(rng)))
+            };
+            let ((name, at), (_, to)) = (spot(), spot());
+            // Its buttons and a drag of it do what no test window can.
+            if f32::from(at.y) < h.read(|r| r.titlebar_h) {
+                return "no presses on the title bar".into();
+            }
+            let (what, times) = (rng.below(8), 1 + rng.below(2));
+            let button = if what == 0 { MouseButton::Right } else { MouseButton::Left };
+            let modifiers = Modifiers::none();
+            h.cx.simulate_mouse_move(at, None, modifiers);
+            for click_count in 1..=times {
+                h.cx.simulate_event(MouseDownEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                });
+                let end = if what == 1 { to } else { at };
+                if what == 1 {
+                    h.cx.simulate_mouse_move(to, button, modifiers);
+                }
+                h.cx.simulate_event(MouseUpEvent { button, position: end, modifiers, click_count });
+            }
+            h.settle();
+            format!("{button:?} {times} times on {name:?} at {at:?}{}", if what == 1 { ", dragged" } else { "" })
+        }
         0..=2 => {
             let (pane, i) = (rng.below(4), rng.below(1000));
             h.update(|r, cx| {
@@ -193,8 +543,92 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
         8 => {
             let (file, pane) = (rng.below(3), rng.below(3));
             let path = h._dir.0.join(format!("Downloads/dl_{file}.png"));
+            // Several at once, one of the library with some from outside.
+            if rng.below(3) == 0 {
+                let own = rng.below(1000);
+                let mut files: Vec<PathBuf> =
+                    (0..=file).map(|k| h._dir.0.join(format!("Downloads/dl_{k}.png"))).collect();
+                files.extend(any_file(h, own));
+                h.update(|r, cx| r.dropped(&files, (pane < r.panes.len()).then_some(pane), cx));
+                return format!("dropped {} files on {pane}", files.len());
+            }
             h.update(|r, cx| r.dropped(std::slice::from_ref(&path), (pane < r.panes.len()).then_some(pane), cx));
             format!("dropped dl_{file} on {pane}")
+        }
+        53 | 54 => {
+            // A camera's RAW file, its JPEG after it, and one of them gone.
+            let raw = src.join(format!("trip/raw_{}.CR2", rng.below(3)));
+            let jpeg = raw.with_extension("JPG");
+            *made += 1;
+            let what = match (raw.exists(), jpeg.exists()) {
+                (false, _) => {
+                    jpeg_picture(&raw, *made as u8);
+                    "a RAW file"
+                }
+                (true, false) => {
+                    jpeg_picture(&jpeg, *made as u8);
+                    "its JPEG"
+                }
+                (true, true) => {
+                    let _ = std::fs::remove_file([&jpeg, &jpeg, &raw][rng.below(3)]);
+                    "one of the two deleted"
+                }
+            };
+            h.update(|r, cx| r.rescan(cx));
+            format!("{what}, {}", raw.display())
+        }
+        55 | 56 => {
+            // From the grid, so that the pane goes through the library's list.
+            let i = rng.below(1000);
+            h.update(|r, cx| {
+                r.go_browse(None, cx);
+                if let Some(&tile) = r.shown.get(i % r.shown.len().max(1)) {
+                    r.open(tile, cx);
+                }
+            });
+            format!("tile {i}")
+        }
+        57 | 58 => {
+            // Outside the library, new or written over, and some hidden by a dot.
+            let n = rng.below(4);
+            let name = [".dot_0.png", ".dot_1.png", "dl_1.png", "dl_new.png"][n];
+            let path = h._dir.0.join("Downloads").join(name);
+            *made += 1;
+            if n > 1 || !path.exists() {
+                picture(&path, 20 + *made as u32 % 40, 30, *made as u8);
+            }
+            let pane = rng.below(5);
+            h.update(|r, cx| r.dropped(std::slice::from_ref(&path), (pane < r.panes.len()).then_some(pane), cx));
+            format!("dropped {name}, just made, on {pane}")
+        }
+        60 | 61 => {
+            // From a folder opened in private mode alone, which leaves no trace.
+            let name = ["a.png", "b.png", ".dot.png", "c.cbz", "d.webm"][rng.below(5)];
+            let file = h._dir.0.join("Hushed").join(name);
+            if !file.exists() {
+                return format!("no {name}");
+            }
+            if !h.read(|r| r.private) {
+                h.update(|r, cx| r.toggle_private(cx));
+            }
+            let pane = rng.below(5);
+            h.update(|r, cx| r.dropped(std::slice::from_ref(&file), (pane < r.panes.len()).then_some(pane), cx));
+            if rng.below(2) == 0 {
+                h.settle();
+            }
+            let over = rng.below(2) == 0 && h.read(|r| r.private);
+            if over {
+                h.update(|r, cx| r.toggle_private(cx));
+            }
+            done.pages_unsure = true;
+            format!("dropped {name} in private{}", if over { ", which ended" } else { "" })
+        }
+        59 => {
+            // One of the library's own, hidden or not.
+            let i = rng.below(1000);
+            let Some(file) = any_file(h, i) else { return "nothing to drop".into() };
+            h.update(|r, cx| r.dropped(std::slice::from_ref(&file), None, cx));
+            format!("dropped {}", file.display())
         }
         9 => {
             let (pane, delta) = (rng.below(4), if rng.below(2) == 0 { 1.0 } else { -1.0 });
@@ -254,7 +688,7 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
                 Kind::Image if crate::exts::ext_lower(&path).is_some_and(|e| e == "png") => {
                     picture(&path, 30 + *made as u32 % 50, 40, *made as u8);
                 }
-                Kind::Book => comic(&path, std::iter::repeat_n(png(40, 60, *made as u8), 1 + *made % 4)),
+                Kind::Book => comic(&path, (0..=*made % 4).map(|k| png(40, 60, (*made * 7 + k * 40) as u8))),
                 _ => return "not written over".into(),
             }
             h.update(|r, cx| r.rescan(cx));
@@ -282,6 +716,12 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
             });
             format!("favorite {i}")
         }
+        62 | 63 => {
+            // The margins of one book, or of all.
+            let one = rng.below(2) == 0;
+            h.update(|r, cx| if one { r.crop_book(r.focused, cx) } else { r.toggle_crop(cx) });
+            format!("margins of {}", if one { "one" } else { "all" })
+        }
         19 => {
             h.update(|r, cx| r.toggle_split_wide(cx));
             "split wide".into()
@@ -289,7 +729,7 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
         20 => {
             let page = rng.below(5);
             h.update(|r, cx| {
-                if r.panes[r.focused].book.is_some() {
+                if r.screen == Screen::Split && r.panes[r.focused].book.is_some() {
                     r.go_to_page(r.focused, page, cx);
                 }
             });
@@ -325,6 +765,8 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
             }
             h.update(|r, cx| r.folders_picked(vec![src.clone()], cx));
             h.settle();
+            // Taken out, it forgets the marks of the files not there.
+            away.clear();
             "the folder taken out and put back".into()
         }
         24 | 25 => {
@@ -430,7 +872,7 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
         }
         37 | 38 => {
             use crate::prefs::TileMotion::{All, Never, Pointed};
-            let (what, n) = (rng.below(11), rng.below(3));
+            let (what, n) = (rng.below(12), rng.below(3));
             h.update(|r, cx| {
                 r.show_settings_page(crate::ui_settings::Page::ALL[rng.below(crate::ui_settings::Page::ALL.len())], cx);
                 let s = &mut r.settings;
@@ -445,6 +887,7 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
                     7 => s.sharp_photos = !s.sharp_photos,
                     8 => s.sharp_books = !s.sharp_books,
                     9 => s.stack_bursts = !s.stack_bursts,
+                    10 => s.lock_after = [0, 1, 30][n],
                     _ => s.wheel_zooms = !s.wheel_zooms,
                 }
                 cx.notify();
@@ -461,12 +904,180 @@ fn step(h: &mut Harness, rng: &mut Rng, made: &mut usize) -> String {
             });
             format!("{} to {at}", if end { "B" } else { "A" })
         }
+        41 | 42 => {
+            // Taken out of its folder, to be put back later under its name.
+            let i = rng.below(1000);
+            let file = h.read(|r| {
+                let n = r.lib.entries.len();
+                let e = (n > 4).then(|| &r.lib.entries[i % n]).filter(|e| crate::library::kept(e.id))?;
+                (e.path.starts_with(&src) && e.path.is_file()).then(|| {
+                    let at = i % n;
+                    (e.path.clone(), r.lib.is_favorite(at), stars_of(r, at), r.private)
+                })
+            });
+            let Some((was, favorite, stars, false)) = file else { return "nothing to take away".into() };
+            *made += 1;
+            let kept_at = h._dir.0.join(format!("away_{made}"));
+            std::fs::rename(&was, &kept_at).unwrap();
+            h.update(|r, cx| r.rescan(cx));
+            let what = format!("took away {}", was.display());
+            away.push(Away { was, kept_at, favorite, stars });
+            what
+        }
+        43..=45 => {
+            if away.is_empty() {
+                return "nothing to put back".into();
+            }
+            let a = away.swap_remove(rng.below(away.len()));
+            if a.was.exists() || !a.was.parent().is_some_and(Path::is_dir) {
+                return "its place is gone".into();
+            }
+            std::fs::rename(&a.kept_at, &a.was).unwrap();
+            h.update(|r, cx| r.rescan(cx));
+            if h.read(|r| r.lib.excluded.iter().any(|dir| a.was.starts_with(dir))) {
+                return "put back in a hidden folder".into();
+            }
+            let back = h.wait_for(|r| {
+                r.lib.find(&a.was).filter(|_| !r.indexing).map(|i| (r.lib.is_favorite(i), stars_of(r, i)))
+            });
+            if h.read(|r| !r.lib.sources.is_empty()) {
+                assert_eq!(back, Some((a.favorite, a.stars)), "{} put back", a.was.display());
+            }
+            format!("put back {}", a.was.display())
+        }
+        46 | 47 => {
+            let page = rng.below(8);
+            h.update(|r, cx| {
+                let own = r.panes[r.focused].book.as_ref().map_or(0, |b| b.own_pages().len());
+                if page < own {
+                    r.toggle_skip(r.focused, page, cx);
+                }
+            });
+            format!("skip page {page}")
+        }
+        49..=52 => {
+            // Some files on and as many back, at the speed of a held key or
+            // slowly, ends where it started.
+            let at = |r: &Rosier| {
+                let p = &r.panes[r.focused];
+                (p.current().and_then(|i| r.lib.path(i)).map(Path::to_path_buf), p.page)
+            };
+            // Two pictures of a folder side by side are one step, and which of
+            // them the pane is on changes as their shapes become known.
+            let fit = |r: &Rosier| {
+                let p = &r.panes[r.focused];
+                r.screen == Screen::Split
+                    && !(p.book.is_none() && p.layout.is_some_and(|l| l.spread))
+                    && r.settings_window.is_none()
+                    && p.current().is_some()
+                    && p.error.is_none()
+                    && !p.slideshow
+                    && r.strip_at(r.focused).is_none()
+            };
+            // Found gone only as it is gone back to, if the library was not read since.
+            let there = |r: &Rosier| r.panes[r.focused].items.iter().all(|&i| r.lib.entries[i].path.exists());
+            if !h.read(|r| fit(r) && there(r)) {
+                return "no file to go on from".into();
+            }
+            // Shuffled, the list is put in an order of its own as the first folder read
+            // as pages comes, and the way begins anew.
+            let ordered = |r: &Rosier| r.panes[r.focused].unshuffled.is_some();
+            let was_ordered = h.read(ordered);
+            let (n, fast) = (1 + rng.below(5), rng.below(2) == 0);
+            // A video at its end goes on by itself, so they all stand still.
+            let hold = |h: &mut Harness| {
+                h.update(|r, _| {
+                    for p in &mut r.panes {
+                        p.paused = true;
+                        if let Some(v) = &p.video {
+                            v.set_paused(true);
+                        }
+                    }
+                });
+            };
+            // A key pressed while a book is still being read goes past it.
+            let wait = |h: &mut Harness, fast: bool| {
+                let ix = h.read(|r| r.focused);
+                let book = |r: &Rosier| r.panes[ix].current().is_some_and(|i| r.lib.entries[i].kind == Kind::Book);
+                if !fast || h.read(book) {
+                    h.wait_for(|r| (r.panes[ix].on_screen() || r.strip_at(ix).is_some()).then_some(()));
+                }
+            };
+            hold(h);
+            wait(h, false);
+            let start = h.read(at);
+            let mut went = 0;
+            let mut way = vec![start.clone()];
+            for _ in 0..n {
+                let before = h.read(at);
+                let of_a_series = h.read(|r| in_a_series(r, r.focused));
+                h.update(|r, cx| r.step_by_hand(r.focused, 1, cx));
+                hold(h);
+                wait(h, fast);
+                if !h.read(fit) {
+                    return "on to a file it does not go back from".into();
+                }
+                let now = h.read(at);
+                if now == before {
+                    break;
+                }
+                if h.read(ordered) != was_ordered {
+                    return "on to a folder read as pages".into();
+                }
+                // Past either end of a volume comes the next or the one before,
+                // whatever is listed between them.
+                if now.0 != before.0 && (of_a_series || h.read(|r| in_a_series(r, r.focused))) {
+                    return "on to a volume".into();
+                }
+                // One left half read opens there, with pages before it to go
+                // back through.
+                if now.0 != before.0 && now.1 > 0 {
+                    return "on to a book read before".into();
+                }
+                went += 1;
+                way.push(now);
+            }
+            way.push((None, 0));
+            for _ in 0..went {
+                h.update(|r, cx| r.step_by_hand(r.focused, -1, cx));
+                hold(h);
+                wait(h, fast);
+                way.push(h.read(at));
+            }
+            let back = h.read(at);
+            assert_eq!(back, start, "{went} on and as many back, fast: {fast}, {way:#?}");
+            format!("{went} on and back")
+        }
+        48 => {
+            let page = rng.below(8);
+            h.update(|r, cx| {
+                let there = r.panes[r.focused].book.as_ref().is_some_and(|b| page < b.own_pages().len());
+                if r.screen == Screen::Split && there {
+                    r.go_to_strip_page(r.focused, page, cx);
+                }
+            });
+            format!("page {page} in the filmstrip")
+        }
         _ => {
             let key = KEYS[rng.below(KEYS.len())];
             h.keys(key);
             key.into()
         }
     }
+}
+
+/// The `i`th file there is, not one of the folder opened in private mode alone.
+fn any_file(h: &mut Harness, i: usize) -> Option<PathBuf> {
+    let hushed = h._dir.0.join("Hushed").canonicalize().unwrap();
+    let file = h.read(|r| r.lib.entries.get(i % r.lib.entries.len().max(1)).map(|e| e.path.clone()));
+    file.filter(|f| !f.starts_with(hushed))
+}
+
+/// A JPEG at `path`, also under a RAW file's name.
+fn jpeg_picture(path: &Path, seed: u8) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let img = image::RgbImage::from_pixel(48, 32, image::Rgb([seed.wrapping_mul(53), seed.wrapping_mul(91), 128]));
+    img.save_with_format(path, image::ImageFormat::Jpeg).unwrap();
 }
 
 /// Moves the test's clock on, which stands still otherwise.
@@ -479,26 +1090,69 @@ fn let_time_pass(h: &mut Harness) {
     h.cx.run_until_parked();
 }
 
+/// Checks that nothing kept on the disk is of the folder `dir`, or names it.
+fn no_trace_of(h: &Harness, dir: &Path) {
+    let drawn: Vec<PathBuf> =
+        crate::thumb::KEPT.lock().unwrap().iter().filter(|p| p.starts_with(dir)).cloned().collect();
+    assert!(drawn.is_empty(), "thumbnails of private files: {drawn:?}");
+    let name = dir.file_name().unwrap().as_encoded_bytes();
+    for file in std::fs::read_dir(h._dir.0.join("data")).unwrap().flatten() {
+        let text = std::fs::read(file.path()).unwrap_or_default();
+        assert!(!text.windows(name.len()).any(|w| w == name), "{} names {}", file.path().display(), dir.display());
+    }
+}
+
 fn walk(cx: &mut TestAppContext, seed: u64, steps: usize) {
     let dir = TempDir::new("random");
     let src = library(&dir.0);
     let page = std::fs::read(src.join("pngs/shot_0.png")).unwrap();
-    comic(&src.join("books/one.cbz"), std::iter::repeat_n(page.clone(), 5));
-    comic(&src.join("books/two.cbz"), std::iter::repeat_n(page, 3));
+    comic(&src.join("books/one.cbz"), (1..=4).map(|k| png(40, 60, k * 25)).chain([page.clone()]));
+    comic(&src.join("books/two.cbz"), [page].into_iter().chain((1..=2).map(|k| png(40, 60, 255 - k * 25))));
     std::fs::write(src.join("trip/moving.gif"), crate::anim::tests::gif(5, 40, 30, 4)).unwrap();
+    // Every kind of file, one after the other.
+    for i in [0u8, 3, 6, 9] {
+        picture(&src.join(format!("mixed/{i}.png")), 50, 30 + u32::from(i), i);
+    }
+    std::fs::write(src.join("mixed/2.gif"), crate::anim::tests::gif(3, 40, 30, 4)).unwrap();
+    comic(&src.join("mixed/5.cbz"), (0..4).map(|k| png(40, 60, k)));
     if crate::mpv::can_load() {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.webm");
         std::fs::create_dir_all(src.join("clips")).unwrap();
         std::fs::copy(&clip, src.join("clips/a.webm")).unwrap();
         std::fs::copy(&clip, src.join("trip/z.webm")).unwrap();
+        for i in [1, 4, 7] {
+            std::fs::copy(&clip, src.join(format!("mixed/{i}.webm"))).unwrap();
+        }
     }
     for i in 0..3u8 {
         picture(&dir.0.join(format!("Downloads/dl_{i}.png")), 20, 20, i);
     }
+    // Pages with white margins, of different widths.
+    let framed = |edge: u32| {
+        let page = image::RgbImage::from_fn(60, 90, |x, y| {
+            let inside = (edge..60 - edge).contains(&x) && (edge..90 - edge).contains(&y);
+            image::Rgb(if inside { [40, 90, 160] } else { [255; 3] })
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        page.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    };
+    comic(&src.join("books/three.cbz"), [8, 14, 20, 11].map(framed).into_iter());
+    let hushed = dir.0.join("Hushed");
+    for (k, name) in ["a.png", "b.png", ".dot.png"].iter().enumerate() {
+        picture(&hushed.join(name), 30, 20, k as u8 * 60);
+    }
+    comic(&hushed.join("c.cbz"), (0..4).map(|k| png(40, 60, k * 50)));
+    if crate::mpv::can_load() {
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.webm");
+        std::fs::copy(&clip, hushed.join("d.webm")).unwrap();
+    }
+    // As rosier keeps it (/private/var on macOS).
+    let hushed = hushed.canonicalize().unwrap();
     let mut h = Harness::open_in(cx, dir, vec![src]);
     let mut rng = Rng::of(seed);
     let mut log = Steps(seed, Vec::new());
-    let mut made = 0;
+    let mut past = Done::default();
     h.update(|r, cx| {
         r.hold_glides = true;
         r.set_split(4, cx);
@@ -507,12 +1161,12 @@ fn walk(cx: &mut TestAppContext, seed: u64, steps: usize) {
         }
     });
     for n in 1..=steps {
-        let done = if rng.below(60) == 0 {
-            h = h.restart(cx);
-            h.update(|r, _| r.hold_glides = true);
+        let done = if rng.below(25) == 0 {
+            h = restart(h, cx, !past.pages_unsure);
+            past.pages_unsure = h.read(unsure);
             "restarted".into()
         } else {
-            step(&mut h, &mut rng, &mut made)
+            step(&mut h, &mut rng, &mut past)
         };
         log.1.push(done);
         if n % 20 == 0 {
@@ -548,7 +1202,11 @@ fn walk(cx: &mut TestAppContext, seed: u64, steps: usize) {
             });
             println!("{:28} {state}", log.1.last().unwrap());
         }
+        past.pages_unsure |= h.read(unsure);
         h.read(check);
+        if n % 5 == 0 {
+            right_pictures(&mut h);
+        }
         if h.read(|r| r.screen == Screen::Onboarding) {
             break;
         }
@@ -599,6 +1257,7 @@ fn walk(cx: &mut TestAppContext, seed: u64, steps: usize) {
         assert_eq!(loops, crate::db::loops(&conn).unwrap(), "loops");
     }
     h.read(check);
+    no_trace_of(&h, &hushed);
     // Its pictures and videos go now, not with the last seed.
     h.cx.update(|window, _| window.remove_window());
     let_time_pass(&mut h);

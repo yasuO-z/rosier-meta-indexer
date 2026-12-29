@@ -138,7 +138,7 @@ fn up_and_down_go_through_the_pages(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_language_is_chosen_from_its_list(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
-    let open = |h: &mut Harness| h.read(|r| r.settings_window.as_ref().map(|w| w.languages));
+    let open = |h: &mut Harness| h.read(|r| r.settings_window.as_ref().map(|w| w.list.is_some()));
     h.keys("ctrl-,");
     click(&mut h, "settings-language");
     assert_eq!(open(&mut h), Some(true));
@@ -215,7 +215,7 @@ fn memory_can_come_before_speed(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, true);
     open_named(&mut h, "img_2.jpg");
     assert!(h.wait_for(|r| (!r.panes[0].ready.is_empty()).then_some(())).is_some(), "the next one is ready");
-    let ahead = h.read(|r| r.test_prefetch_completed);
+    let ahead = h.read(|r| r.test_decode_completed.get("prefetch").copied().unwrap_or(0));
     h.keys("ctrl-,");
     click(&mut h, "settings-memory-1");
     assert!(h.read(|r| r.settings.save_memory && r.panes[0].ready.is_empty()));
@@ -223,7 +223,10 @@ fn memory_can_come_before_speed(cx: &mut TestAppContext) {
     assert!(h.wait_for(|r| (r.panes[0].shown == r.panes[0].current()).then_some(())).is_some());
     h.keys("right");
     assert!(h.wait_for(|r| (r.panes[0].shown == r.panes[0].current()).then_some(())).is_some());
-    assert_eq!(h.read(|r| (r.test_prefetch_completed, r.panes[0].ready.len())), (ahead, 0));
+    assert_eq!(
+        h.read(|r| (r.test_decode_completed.get("prefetch").copied().unwrap_or(0), r.panes[0].ready.len())),
+        (ahead, 0)
+    );
     session_text(&mut h);
     let mut h = h.restart(cx);
     assert!(h.wait_for(|r| (r.loaded && r.restore.is_none()).then_some(())).is_some());
@@ -727,6 +730,9 @@ fn hidden_names_are_nowhere(cx: &mut TestAppContext) {
         assert_eq!(h.read(|r| r.folder_title(dir)), n);
         assert_eq!(h.read(|r| r.row_alias(0, k.checked_sub(1))), Some(n));
     }
+    // So has the question before one leaves the library.
+    let first = crate::i18n::tf("names.folder", &[("n", "1".into())]);
+    assert_eq!(h.read(|r| r.source_words(&r.lib.sources[0])), (first, None));
     open_named(&mut h, "img_2.jpg");
     let title = h.read(|r| r.title()).unwrap();
     assert_eq!(title, (h.read(|r| r.counter(0)), None), "the place alone");

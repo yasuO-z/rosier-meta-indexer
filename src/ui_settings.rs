@@ -82,8 +82,8 @@ impl Page {
 pub(crate) struct SettingsWindow {
     pub(crate) page: Page,
     scroll: ScrollHandle,
-    /// The list of languages is open.
-    pub(crate) languages: bool,
+    /// The list that is open under a button, by the button's name.
+    pub(crate) list: Option<&'static str>,
     /// The drawings that move, while the page with them is open.
     pub(crate) moving: Option<moving::Moving>,
     /// The licenses, while they are open from the About page.
@@ -108,7 +108,7 @@ pub(crate) struct SettingsWindow {
 /// What of the settings a click can take from under the pointer or bring
 /// there.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Shown(Page, bool, bool, Option<bool>, bool);
+pub(crate) struct Shown(Page, Option<&'static str>, bool, Option<bool>, bool);
 
 impl SettingsWindow {
     fn new(
@@ -125,7 +125,7 @@ impl SettingsWindow {
                 .filter_map(|b| crate::render_images::to_render_image(crate::lock::builtin_small(b)?))
                 .collect(),
             scroll: ScrollHandle::new(),
-            languages: false,
+            list: None,
             moving: None,
             licenses: None,
             policy: false,
@@ -138,7 +138,7 @@ impl SettingsWindow {
     pub(crate) fn shown(&self) -> Shown {
         Shown(
             self.page,
-            self.languages,
+            self.list,
             self.policy,
             self.licenses.as_ref().map(|l| l.text.is_some()),
             self.lock.dialog.is_some(),
@@ -225,7 +225,7 @@ impl Rosier {
         let Some(window) = &mut self.settings_window else { return };
         self.keys_back = true;
         window.page = page;
-        window.languages = false;
+        window.list = None;
         window.licenses = None;
         window.policy = false;
         window.undo = None;
@@ -244,8 +244,8 @@ impl Rosier {
         let Some(window) = &mut self.settings_window else { return };
         if window.lock.dialog.is_some() {
             self.close_password_dialog(cx);
-        } else if window.languages {
-            window.languages = false;
+        } else if window.list.is_some() {
+            window.list = None;
         } else if window.policy {
             self.show_settings_page(Page::About, cx);
         } else if let Some(licenses) = &mut window.licenses {
@@ -289,7 +289,7 @@ impl Rosier {
             "escape" => self.settings_back(cx),
             _ if settings.lock.dialog.is_some() => return,
             "up" | "down" if settings.licenses.is_none() && !settings.policy => {
-                if !settings.languages {
+                if settings.list.is_none() {
                     let at = Page::ALL.iter().position(|p| *p == settings.page).unwrap_or(0);
                     let to = if key == "down" { at + 1 } else { at.saturating_sub(1) };
                     if to != at && to < Page::ALL.len() {
