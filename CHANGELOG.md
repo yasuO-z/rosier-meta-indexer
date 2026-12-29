@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+Merged upstream [nao1215/rosier](https://github.com/nao1215/rosier) changes through `v0.24.0` (`937fba8e`).
+
+### Added
+
+- Automatic lock after 1, 5, 10, 15, or 30 minutes of inactivity in Privacy settings (does not lock while a video or slideshow is playing).
+- Table of contents popup for PDFs and picture EPUBs above the page number.
+- Skip pages in books from the filmstrip right-click menu without modifying the file.
+- Open multiple dropped or CLI-supplied files across folders as a standalone sequence.
+- Respect reading direction and spreads declared by EPUBs, ComicInfo.xml, and PDFs.
+- Exif TIFF tag `0x9286` fallback for Fooocus generation metadata.
+- GPG release signing support for release artifacts.
+
+### Changed
+
+- Much faster page turning and lower memory usage in large solid 7z comic archives via `lzma-rust2`.
+- Extracted the library left sidebar into a dedicated module while keeping Tags, Saved queries, multi-select Bulk Bar, and the right-side Inspector panel.
+- Moved the hover-only tile multi-select checkbox into `under_pointer` rendering to reduce redraw overhead when tiles animate.
+- Preserved fork-owned CI workflows, docs, packaging, `PRAGMA user_version` progression (`3 -> 4 -> 5`), and AI metadata extraction.
+
+### Removed
+
+- Dropped Alpine Linux (`.apk` / musl) support and removed its CI/release builds; Alpine Linux is not supported in this fork.
+
+### Fixed
+
+- Fixed a panic when drawing the seek-bar heat ridge with an empty profile.
+- Fixed spelling errors across localized strings and the About screen.
+- Merged upstream reliability fixes covering multi-window/rescan state consistency, case-only renames, private mode session isolation, audio-less video seeking, and moving tile playback.
+
 ## [0.1.0] - 2026-12-26
 
 Forked from [nao1215/rosier](https://github.com/nao1215/rosier) (`v0.22.0` + upstream improvements through `4fd0aac5`) as `rosier-meta-indexer`.

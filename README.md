@@ -182,7 +182,7 @@ Checked in December 2026. ? means we found no clear answer. Photos is Windows 11
 |:--|:--|
 | Windows | Portable `.zip` (x64 and ARM) |
 | macOS | `.dmg` or `.zip` (Apple silicon) |
-| Linux | `.deb`, `.rpm`, `.apk`, `.AppImage`, or `.tar.gz` (x86_64 and ARM) |
+| Linux | `.deb`, `.rpm`, `.AppImage`, or `.tar.gz` (x86_64 and ARM) |
 
 Prebuilt archives are published on [GitHub Releases](https://github.com/yasuO-z/rosier-meta-indexer/releases). `x86_64` is for Intel and AMD, `aarch64` for ARM (Snapdragon, Apple silicon, Raspberry Pi 5 and the like).
 
@@ -210,7 +210,6 @@ On macOS 14 and earlier, right-clicking `Rosier Meta Indexer.app` and choosing O
 |:--|:--|:--|
 | `.deb` | Debian, Ubuntu, Linux Mint | installed with it |
 | `.rpm` | Fedora, openSUSE | installed with it when your repositories have it |
-| `.apk` | Alpine Linux 3.24 and later | installed with it |
 | `.AppImage` | any distribution with glibc 2.35 or newer | included |
 | `.tar.gz` | any distribution with glibc 2.35 or newer | install it yourself (below) |
 
@@ -232,15 +231,6 @@ AppImage: make it executable and run it.
 ```sh
 chmod +x rosier-meta-indexer-*-x86_64-unknown-linux-gnu.AppImage
 ```
-
-<details>
-<summary>Alpine</summary>
-
-```sh
-sudo apk add --allow-untrusted ./rosier-meta-indexer-*-x86_64-alpine-linux-musl.apk
-```
-
-</details>
 
 <details>
 <summary>.tar.gz</summary>

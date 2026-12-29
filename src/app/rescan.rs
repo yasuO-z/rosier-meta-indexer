@@ -211,9 +211,11 @@ impl Rosier {
                 self.read_info(ix, cx);
             }
         }
-        if self.browse_info.as_ref().is_some_and(|(id, _, _)| {
-            total.changed_ids.contains(id) || total.replaced_ids.contains(id)
-        }) {
+        if self
+            .browse_info
+            .as_ref()
+            .is_some_and(|(id, _, _)| total.changed_ids.contains(id) || total.replaced_ids.contains(id))
+        {
             self.browse_info = None;
             self.browse_info_reading = None;
             if self.inspector_visible {

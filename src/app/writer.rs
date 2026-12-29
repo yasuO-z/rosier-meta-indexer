@@ -125,9 +125,7 @@ impl Writer {
                 }
                 Ok(())
             }
-            Mark::SavedQueryRename(qid, name, modified) => {
-                db::rename_saved_query(c, resolve_q(*qid), name, *modified)
-            }
+            Mark::SavedQueryRename(qid, name, modified) => db::rename_saved_query(c, resolve_q(*qid), name, *modified),
             Mark::SavedQueryDelete(qid) => db::delete_saved_query(c, resolve_q(*qid)),
             Mark::Watch(id, w) => db::set_position(c, *id, w),
             Mark::Unfinished(id) => db::set_unfinished(c, *id),

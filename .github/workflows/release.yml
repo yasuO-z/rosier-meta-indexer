@@ -123,8 +123,6 @@ jobs:
             "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.rpm" \
             "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.AppImage" \
             "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.AppImage" \
-            "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-alpine-linux-musl.apk" \
-            "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-alpine-linux-musl.apk" \
             "rosier-meta-indexer-${GITHUB_REF_NAME}-x86_64-pc-windows-msvc.zip" \
             "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-pc-windows-msvc.zip" \
             "rosier-meta-indexer-${GITHUB_REF_NAME}-aarch64-apple-darwin.zip" \

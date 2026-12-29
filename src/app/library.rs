@@ -380,5 +380,4 @@ impl Rosier {
         })
         .detach();
     }
-
 }

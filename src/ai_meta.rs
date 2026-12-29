@@ -681,7 +681,6 @@ fn decode_comment(bytes: &[u8]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-
 /// A JSON value as text, a string without its quotes.
 pub(super) fn plain(v: &serde_json::Value) -> String {
     match v {
@@ -946,7 +945,6 @@ mod tests {
         std::fs::write(&path, &png).unwrap();
         assert_eq!(read(&path).unwrap().prompt, "a fox");
     }
-
 
     fn crc32(bytes: &[u8]) -> u32 {
         let mut c = !0u32;
