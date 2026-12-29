@@ -26,6 +26,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # A fetch from GitHub that stands still for 30 s ends, and the checkout tries
+  # again. It hung until the job was cancelled.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "30"
   CARGO_TERM_COLOR: always
   # libjpeg-turbo is built from the source turbojpeg-sys bundles and linked
   # statically, the same way the release binaries are.
@@ -116,8 +120,19 @@ jobs:
           shared-key: release-test-2
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Each test writes its own library and database there, and the runner's
+      # second disk is the faster one.
+      - name: Put temporary files on the faster disk
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "TMP=${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+          echo "TEMP=${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+
       - name: Run tests
-        run: cargo test --release --locked --features vendored-turbojpeg
+        # rosier-meta-indexer itself at level 1 builds faster while keeping
+        # dependencies at level 3.
+        run: cargo test --release --locked --features vendored-turbojpeg --config profile.release.package.rosier-meta-indexer.opt-level=1
 
   # Each system has code the others do not compile.
   clippy:
